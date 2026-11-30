@@ -903,6 +903,88 @@ mod tests {
         ));
     }
 
+    /// Real OpenSSH end-to-end smoke test for `connect` → `download` → `upload`
+    /// through `SftpManager`, including progress events. Needs a local sshd that
+    /// accepts the key and shares this filesystem, plus a display (Xvfb works):
+    ///
+    /// ```text
+    /// NEXUS_TEST_SSH_KEY=/path/key NEXUS_TEST_SSH_PORT=2222 NEXUS_TEST_SSH_USER=root \
+    ///   xvfb-run -a cargo test --lib real_openssh_panel_round_trip -- --ignored
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs a local OpenSSH server: NEXUS_TEST_SSH_KEY / NEXUS_TEST_SSH_PORT"]
+    async fn real_openssh_panel_round_trip() {
+        use tauri::Listener;
+        let key = std::env::var("NEXUS_TEST_SSH_KEY").expect("set NEXUS_TEST_SSH_KEY");
+        let port = std::env::var("NEXUS_TEST_SSH_PORT")
+            .expect("set NEXUS_TEST_SSH_PORT")
+            .parse()
+            .expect("NEXUS_TEST_SSH_PORT must be a port number");
+        let username = std::env::var("NEXUS_TEST_SSH_USER").unwrap_or_else(|_| "root".into());
+        let app = tauri::Builder::<tauri::Wry>::default()
+            .any_thread()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let manager = make_manager();
+        let dir = std::env::temp_dir().join(format!("nexus-sftp-real-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let req = ConnectRequest {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            username,
+            auth: Some(crate::ssh::session::AuthMethod::PrivateKey {
+                path: key,
+                passphrase: None,
+            }),
+            cols: 80,
+            rows: 24,
+            connect_timeout_secs: Some(5),
+            legacy_crypto: None,
+            config_id: None,
+            sidecar: None,
+        };
+        let progress = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let events = progress.clone();
+        app.listen("nx://sftp/progress", move |ev| {
+            events
+                .lock()
+                .push(serde_json::from_str::<serde_json::Value>(ev.payload()).unwrap());
+        });
+        let bytes: Vec<u8> = (0..25 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            manager
+                .connect(app.handle(), "test".into(), req)
+                .await
+                .unwrap();
+            let (source, remote, downloaded) = (path("source"), path("remote"), path("downloaded"));
+            tokio::fs::write(&source, &bytes).await.unwrap();
+            let n = manager
+                .download("test", &source, &downloaded, "dl", app.handle())
+                .await
+                .unwrap();
+            assert_eq!(n, bytes.len() as u64);
+            assert_eq!(tokio::fs::read(&downloaded).await.unwrap(), bytes);
+            let n = manager
+                .upload("test", &source, &remote, "ul", app.handle())
+                .await
+                .unwrap();
+            assert_eq!(n, bytes.len() as u64);
+            assert_eq!(tokio::fs::read(&remote).await.unwrap(), bytes);
+            manager.close("test").await;
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+        let progress = progress.lock();
+        for id in ["dl", "ul"] {
+            assert!(progress.iter().any(|p| p["transferId"] == id
+                && p["phase"] == "transferring"
+                && p["transferred"].as_u64().is_some_and(|n| n > 0)));
+        }
+    }
+
     #[test]
     fn cancel_unknown_transfer_is_noop() {
         let mgr = make_manager();

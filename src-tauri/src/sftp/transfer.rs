@@ -554,7 +554,6 @@ struct Job {
     target: Location,
     canonical_target: Option<(Location, Location)>,
     source_stamp: Option<Stamp>,
-    source_hash: Option<[u8; 32]>,
     stage: Option<Stage>,
     checkpoint: Checkpoint,
 }
@@ -566,7 +565,6 @@ impl Job {
             target,
             canonical_target: None,
             source_stamp: None,
-            source_hash: None,
             stage: None,
             checkpoint: Checkpoint::default(),
         }
@@ -616,41 +614,21 @@ impl Job {
         }
         let total = self.total();
         let mut buf = vec![0; CHUNK];
-        if self.source_hash.is_none() || resumed {
-            // A closed local stream does not prove that the server finished its
-            // in-flight write. Bind the entire uncertain write (not just the tail
-            // already visible on disk) to the same source snapshot we hash here.
-            // Any late application at that offset must then be idempotent.
+        if resumed {
+            // Re-read only the prefix already copied (plus the one unacknowledged
+            // write) and bind it to the checkpoint. A first attempt must not read the
+            // whole remote source before transferring: that pass emitted no progress
+            // and left downloads at 0 B for as long as the download itself.
             let cp = &self.checkpoint;
-            let hash = if cp.pending.is_empty() {
-                hash_exact(&mut src, total, &mut buf, source_changed).await?
-            } else {
-                let tail_at = cp.offset;
-                let pending_len = cp.pending.len();
-                let remaining = total
-                    .checked_sub(tail_at)
-                    .and_then(|n| n.checked_sub(pending_len as u64))
-                    .ok_or_else(partial_changed)?;
-                let mut hash = hash_exact(&mut src, tail_at, &mut buf, source_changed).await?;
-                let pending = &mut buf[..pending_len];
-                read_exact(&mut src, pending, source_changed).await?;
-                if pending != cp.pending.as_slice() {
-                    return Err(source_changed());
-                }
-                hash.update(pending);
-                hash_remaining(&mut src, remaining, &mut buf, source_changed, hash).await?
-            };
-            if src.read(&mut buf[..1]).await? != 0
-                || src.stamp().await? != stamp
-                || self.source.attrs(s).await?.as_ref() != Some(&stamp)
-            {
+            let prefix = hash_exact(&mut src, cp.offset, &mut buf, source_changed).await?;
+            if prefix.finalize() != cp.hash.clone().finalize() {
                 return Err(source_changed());
             }
-            let digest = hash.finalize().into();
-            if self.source_hash.is_some_and(|old| old != digest) {
+            let pending = &mut buf[..cp.pending.len()];
+            read_exact(&mut src, pending, source_changed).await?;
+            if pending != cp.pending.as_slice() {
                 return Err(source_changed());
             }
-            self.source_hash = Some(digest);
         }
         // If creation's reply was lost, never adopt the resulting path. Start with
         // a fresh capability while the checkpoint is still zero.
@@ -738,8 +716,7 @@ impl Job {
             }
         }
         let expected: [u8; 32] = cp.hash.clone().finalize().into();
-        if Some(expected) != self.source_hash
-            || src.read(&mut buf[..1]).await? != 0
+        if src.read(&mut buf[..1]).await? != 0
             || src.stamp().await? != stamp
             || self.source.attrs(s).await?.as_ref() != Some(&stamp)
         {
@@ -808,20 +785,11 @@ impl Job {
 
 async fn hash_exact(
     file: &mut Endpoint,
-    remaining: u64,
-    buf: &mut [u8],
-    err: fn() -> SftpError,
-) -> Result<Sha256, SftpError> {
-    hash_remaining(file, remaining, buf, err, Sha256::new()).await
-}
-
-async fn hash_remaining(
-    file: &mut Endpoint,
     mut remaining: u64,
     buf: &mut [u8],
     err: fn() -> SftpError,
-    mut hash: Sha256,
 ) -> Result<Sha256, SftpError> {
+    let mut hash = Sha256::new();
     while remaining != 0 {
         let cap = remaining.min(buf.len() as u64) as usize;
         let n = file.read(&mut buf[..cap]).await?;

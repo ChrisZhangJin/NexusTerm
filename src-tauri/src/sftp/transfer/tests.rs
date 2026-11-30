@@ -28,7 +28,6 @@ enum Fault {
     None,
     FirstPath,
     SourceRead(u64),
-    SourceCopy(u64),
     WritePartial(u64),
     WriteNone,
     Deny,
@@ -40,6 +39,7 @@ struct Server {
     files: HashMap<String, disk::File>,
     fault: Fault,
     drop_stream: CancellationToken,
+    source_read: Arc<std::sync::atomic::AtomicU64>,
 }
 fn status(id: u32) -> Status {
     Status {
@@ -143,19 +143,12 @@ impl server::Handler for Server {
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
-        // Initial source hash reads the entire file. Offset rolls back to zero
-        // on the same handle when the real transfer starts.
-        if handle.starts_with("/source:") {
-            if let Fault::SourceRead(at) = self.fault {
-                let file = self.files.get_mut(&handle).unwrap();
-                if offset == 0 && file.stream_position().map_err(io_status)? > 0 {
-                    self.fault = Fault::SourceCopy(at);
-                }
-            }
-            if matches!(self.fault, Fault::SourceCopy(at) if offset >= at) {
-                self.drop_stream.cancel();
-                return Err(StatusCode::ConnectionLost);
-            }
+        // Fault before the copy pass reaches `at` (the source is read once, in order).
+        if handle.starts_with("/source:")
+            && matches!(self.fault, Fault::SourceRead(at) if offset >= at)
+        {
+            self.drop_stream.cancel();
+            return Err(StatusCode::ConnectionLost);
         }
         let file = self.files.get_mut(&handle).unwrap();
         file.seek(SeekFrom::Start(offset)).map_err(io_status)?;
@@ -164,6 +157,10 @@ impl server::Handler for Server {
         data.truncate(n);
         if data.is_empty() {
             return Err(StatusCode::Eof);
+        }
+        if handle.starts_with("/source:") {
+            self.source_read
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Data { id, data })
     }
@@ -233,6 +230,14 @@ fn test_attrs(meta: &disk::Metadata) -> FileAttributes {
 }
 
 async fn link(root: &Sandbox, fault: Fault) -> SftpSession {
+    link_counting(root, fault, Arc::default()).await
+}
+
+async fn link_counting(
+    root: &Sandbox,
+    fault: Fault,
+    source_read: Arc<std::sync::atomic::AtomicU64>,
+) -> SftpSession {
     let (client, mut relay_a) = tokio::io::duplex(32 * 1024);
     let (server, mut relay_b) = tokio::io::duplex(32 * 1024);
     let drop_stream = CancellationToken::new();
@@ -243,6 +248,7 @@ async fn link(root: &Sandbox, fault: Fault) -> SftpSession {
             files: HashMap::new(),
             fault,
             drop_stream: drop_stream.clone(),
+            source_read,
         },
     )
     .await;
@@ -619,5 +625,39 @@ async fn simultaneous_tasks_have_distinct_staging_and_one_publisher() {
     assert_ne!(f.part(&a), f.part(&b));
     let (ra, rb) = tokio::join!(a.publish(&s), b.publish(&s));
     assert_ne!(ra.is_ok(), rb.is_ok());
+    assert_eq!(disk::read(f.target()).unwrap(), f.bytes);
+}
+
+// Regression for 422aafc: the first attempt hashed the whole remote source before
+// emitting any progress, so a real download sat at "0 B" for the duration of a
+// silent full read. Progress must start before more than one chunk is read.
+#[tokio::test]
+async fn download_reports_progress_before_reading_whole_source() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::new(false);
+    let reads = Arc::<std::sync::atomic::AtomicU64>::default();
+    let s = link_counting(&f.remote, Fault::None, reads.clone()).await;
+    let mut job = f.job();
+    let seen = parking_lot::Mutex::new(Vec::new());
+    job.attempt(&s, false, &|phase, bytes, total| {
+        if matches!(phase, Phase::Transferring) {
+            seen.lock()
+                .push((bytes, total, reads.load(Ordering::Relaxed)));
+        }
+    })
+    .await
+    .unwrap();
+    let seen = seen.into_inner();
+    assert_eq!(
+        seen.first().map(|s| (s.0, s.1)),
+        Some((0, f.bytes.len() as u64))
+    );
+    assert_eq!(
+        seen[0].2, 0,
+        "source was read before the first progress event"
+    );
+    // Only the copy pass reads the source: no separate whole-file pre-hash.
+    assert_eq!(reads.load(Ordering::Relaxed), f.bytes.len() as u64);
+    job.publish(&s).await.unwrap();
     assert_eq!(disk::read(f.target()).unwrap(), f.bytes);
 }
