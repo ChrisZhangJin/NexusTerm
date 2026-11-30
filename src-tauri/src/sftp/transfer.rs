@@ -506,18 +506,20 @@ impl Stage {
         )
     }
 
-    async fn cleanup(&self, s: &SftpSession) {
+    /// Best effort. `part_moved` means publication renamed the part file to the
+    /// destination, so only the (now empty) staging directory is left to remove.
+    async fn cleanup(&self, s: &SftpSession, part_moved: bool) {
         if self.verify_path(s).await.is_err() {
             return;
         }
         match (&self.dir, &self.part) {
             (Location::Local(dir), Location::Local(part)) => {
-                if fs::remove_file(part).await.is_ok() {
+                if part_moved || fs::remove_file(part).await.is_ok() {
                     let _ = fs::remove_dir(dir).await;
                 }
             }
             (Location::Remote(dir), Location::Remote(part)) => {
-                if s.remove_file(part).await.is_ok() {
+                if part_moved || s.remove_file(part).await.is_ok() {
                     let _ = s.remove_dir(dir).await;
                 }
             }
@@ -590,9 +592,6 @@ impl Job {
         let (target, parent) = self.canonical_target.as_ref().unwrap();
         if target.attrs(s).await?.is_some() {
             return Err(exists());
-        }
-        if matches!(target, Location::Remote(_)) && !s.supports_hardlink() {
-            return Err(problem(crate::tr!("服务器不支持 hardlink@openssh.com，无法安全发布上传文件。", "Server lacks hardlink@openssh.com; enable it or use another destination to publish uploads safely.")));
         }
         // Canonical target parent is resolved once. Source is checked both by path
         // and by handle and must be a regular file (not a symlink).
@@ -760,25 +759,64 @@ impl Job {
     async fn publish(&self, s: &SftpSession) -> Result<u64, SftpError> {
         let stage = self.stage.as_ref().unwrap();
         let (target, _) = self.canonical_target.as_ref().unwrap();
+        let unknown = |e| {
+            SftpError::Transport(crate::tr!(
+                "发布结果未知，请检查目标文件；未重试：{}",
+                "Publication outcome unknown; inspect the destination. Not retried: {}",
+                e
+            ))
+        };
         // Single publication attempt. A link creates a new name or fails, even
         // if a different file/symlink appears after the earlier existence check.
-        match (&stage.part, target) {
+        let part_moved = match (&stage.part, target) {
             (Location::Local(part), Location::Local(dest)) => match fs::hard_link(part, dest).await {
-                Ok(()) => (),
+                Ok(()) => false,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists()),
                 Err(e) => return Err(problem(crate::tr!("无法安全发布本地文件（需要支持硬链接的目标文件系统）：{}", "Can't publish safely (destination filesystem must support hard links): {}", e))),
             },
-            (Location::Remote(part), Location::Remote(dest)) => match s.hardlink(part, dest).await {
-                Ok(true) => (),
+            (Location::Remote(part), Location::Remote(dest)) if s.supports_hardlink() => match s.hardlink(part, dest).await {
+                Ok(true) => false,
                 Ok(false) => return Err(problem("Server does not support safe no-overwrite publication (hardlink@openssh.com)")),
                 Err(e) => match SftpError::from(e) {
-                    SftpError::Transport(e) => return Err(SftpError::Transport(crate::tr!("发布结果未知，请检查目标文件；未重试：{}", "Publication outcome unknown; inspect the destination. Not retried: {}", e))),
+                    SftpError::Transport(e) => return Err(unknown(e)),
                     e => return Err(problem(crate::tr!("无法安全发布；请检查是否有同名目标及服务器的硬链接权限：{}", "Couldn't publish safely; check whether the destination exists and whether the server permits hard links: {}", e))),
                 },
             },
+            // Fallback for servers without hardlink@openssh.com: plain SSH_FXP_RENAME
+            // (never posix-rename@openssh.com, which overwrites by design). SFTP v3
+            // requires rename to fail when newpath exists, and OpenSSH's sftp-server
+            // implements that with link()+unlink() (falling back to a stat check +
+            // rename() where links are unsupported). Other servers may map it to a
+            // plain rename(2) that silently replaces the target, so we re-check
+            // immediately before renaming; a file created in the window between
+            // that check and the server's rename may still be overwritten on such
+            // servers. This residual race is documented in the README.
+            (Location::Remote(part), Location::Remote(dest)) => {
+                if target.attrs(s).await?.is_some() {
+                    return Err(exists());
+                }
+                match s.rename(part, dest).await {
+                    Ok(()) => true,
+                    Err(e) => match SftpError::from(e) {
+                        SftpError::Transport(e) => return Err(unknown(e)),
+                        // SFTP v3 reports an existing newpath only as a generic
+                        // failure; look again to report it as the usual conflict.
+                        e => {
+                            return Err(match target.attrs(s).await {
+                                Ok(Some(_)) => exists(),
+                                _ => problem(crate::tr!(
+                                    "无法发布上传文件（重命名临时文件失败）：{}",
+                                    "Couldn't publish the upload (renaming the staged file failed): {}",
+                                    e
+                                )),
+                            })
+                        }
+                    },
+                }
+            }
             _ => unreachable!(),
-        }
-        stage.cleanup(s).await;
+        };
+        stage.cleanup(s, part_moved).await;
         Ok(self.total())
     }
 }

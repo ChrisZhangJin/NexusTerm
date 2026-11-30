@@ -32,6 +32,9 @@ enum Fault {
     WriteNone,
     Deny,
     PublishLost,
+    // Another writer creates the target between the client's final existence
+    // check and the server executing SSH_FXP_RENAME.
+    RaceRename,
 }
 
 struct Server {
@@ -40,6 +43,8 @@ struct Server {
     fault: Fault,
     drop_stream: CancellationToken,
     source_read: Arc<std::sync::atomic::AtomicU64>,
+    // Whether hardlink@openssh.com is advertised and served.
+    hardlink: bool,
 }
 fn status(id: u32) -> Status {
     Status {
@@ -68,7 +73,9 @@ impl server::Handler for Server {
     }
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
         let mut v = Version::new();
-        v.extensions.insert(HARDLINK.into(), "1".into());
+        if self.hardlink {
+            v.extensions.insert(HARDLINK.into(), "1".into());
+        }
         Ok(v)
     }
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
@@ -113,6 +120,25 @@ impl server::Handler for Server {
     }
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
         disk::remove_file(self.path(&path)).map_err(io_status)?;
+        Ok(status(id))
+    }
+    // No-clobber SSH_FXP_RENAME as OpenSSH's sftp-server does it: link + unlink.
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: String,
+        newpath: String,
+    ) -> Result<Status, StatusCode> {
+        let (from, to) = (self.path(&oldpath), self.path(&newpath));
+        if matches!(self.fault, Fault::RaceRename) {
+            disk::write(&to, b"raced").unwrap();
+        }
+        disk::hard_link(&from, &to).map_err(io_status)?;
+        disk::remove_file(&from).map_err(io_status)?;
+        if matches!(self.fault, Fault::PublishLost) {
+            self.drop_stream.cancel();
+            return Err(StatusCode::ConnectionLost);
+        }
         Ok(status(id))
     }
     async fn open(
@@ -192,7 +218,7 @@ impl server::Handler for Server {
         request: String,
         data: Vec<u8>,
     ) -> Result<Packet, StatusCode> {
-        if request != HARDLINK {
+        if request != HARDLINK || !self.hardlink {
             return Err(StatusCode::OpUnsupported);
         }
         fn path(data: &mut &[u8]) -> String {
@@ -230,12 +256,26 @@ fn test_attrs(meta: &disk::Metadata) -> FileAttributes {
 }
 
 async fn link(root: &Sandbox, fault: Fault) -> SftpSession {
-    link_counting(root, fault, Arc::default()).await
+    link_with(root, fault, true, Arc::default()).await
+}
+
+/// A server without hardlink@openssh.com (nor fsync/limits/posix-rename).
+async fn link_plain(root: &Sandbox, fault: Fault) -> SftpSession {
+    link_with(root, fault, false, Arc::default()).await
 }
 
 async fn link_counting(
     root: &Sandbox,
     fault: Fault,
+    source_read: Arc<std::sync::atomic::AtomicU64>,
+) -> SftpSession {
+    link_with(root, fault, true, source_read).await
+}
+
+async fn link_with(
+    root: &Sandbox,
+    fault: Fault,
+    hardlink: bool,
     source_read: Arc<std::sync::atomic::AtomicU64>,
 ) -> SftpSession {
     let (client, mut relay_a) = tokio::io::duplex(32 * 1024);
@@ -249,6 +289,7 @@ async fn link_counting(
             fault,
             drop_stream: drop_stream.clone(),
             source_read,
+            hardlink,
         },
     )
     .await;
@@ -321,18 +362,21 @@ impl Fixture {
 }
 
 async fn interrupted(upload: bool, initial: bool) {
+    interrupted_on(upload, initial, true).await;
+}
+
+async fn interrupted_on(upload: bool, initial: bool, hardlink: bool) {
     let f = Fixture::new(upload);
     let mut job = f.job();
-    let first = link(
-        &f.remote,
-        match (upload, initial) {
-            (true, true) => Fault::WriteNone,
-            (true, false) => Fault::WritePartial(1),
-            (false, true) => Fault::SourceRead(0),
-            (false, false) => Fault::SourceRead(1),
-        },
-    )
+    let connect = |fault| link_with(&f.remote, fault, hardlink, Arc::default());
+    let first = connect(match (upload, initial) {
+        (true, true) => Fault::WriteNone,
+        (true, false) => Fault::WritePartial(1),
+        (false, true) => Fault::SourceRead(0),
+        (false, false) => Fault::SourceRead(1),
+    })
     .await;
+    assert_eq!(first.supports_hardlink(), hardlink);
     assert!(matches!(
         job.attempt(&first, false, &|_, _, _| ()).await,
         Err(SftpError::Transport(_))
@@ -348,7 +392,7 @@ async fn interrupted(upload: bool, initial: bool) {
     if upload && !initial {
         assert_eq!(expected, before + 27);
     }
-    let second = link(&f.remote, Fault::None).await;
+    let second = connect(Fault::None).await;
     let start = parking_lot::Mutex::new(None);
     job.attempt(&second, true, &|phase, bytes, _| {
         if matches!(phase, Phase::Transferring) {
@@ -362,6 +406,7 @@ async fn interrupted(upload: bool, initial: bool) {
     assert_eq!(job.publish(&second).await.unwrap(), f.bytes.len() as u64);
     assert_eq!(disk::read(f.target()).unwrap(), f.bytes);
     assert!(!f.part(&job).exists());
+    assert!(!f.part(&job).parent().unwrap().exists());
 }
 
 #[tokio::test]
@@ -660,4 +705,74 @@ async fn download_reports_progress_before_reading_whole_source() {
     assert_eq!(reads.load(Ordering::Relaxed), f.bytes.len() as u64);
     job.publish(&s).await.unwrap();
     assert_eq!(disk::read(f.target()).unwrap(), f.bytes);
+}
+
+// Servers that don't advertise hardlink@openssh.com publish uploads via plain
+// SSH_FXP_RENAME of the staged file (regression: refused at 0 B after 422aafc).
+#[tokio::test]
+async fn upload_without_hardlink_publishes_by_rename() {
+    let f = Fixture::new(true);
+    let s = link_plain(&f.remote, Fault::None).await;
+    assert!(!s.supports_hardlink());
+    let mut job = f.job();
+    job.attempt(&s, false, &|_, _, _| ()).await.unwrap();
+    let part = f.part(&job);
+    assert!(part.exists());
+    assert_eq!(job.publish(&s).await.unwrap(), f.bytes.len() as u64);
+    assert_eq!(disk::read(f.target()).unwrap(), f.bytes);
+    // The part was moved, and cleanup removed the then-empty staging directory.
+    assert!(!part.exists());
+    assert!(!part.parent().unwrap().exists());
+    assert_eq!(disk::read_dir(&f.remote.0).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn upload_without_hardlink_never_overwrites() {
+    // Target appears after the attempt but before publication's re-check.
+    let f = Fixture::new(true);
+    let s = link_plain(&f.remote, Fault::None).await;
+    let mut job = f.job();
+    job.attempt(&s, false, &|_, _, _| ()).await.unwrap();
+    disk::write(f.target(), b"early").unwrap();
+    let err = job.publish(&s).await.unwrap_err();
+    assert_eq!(err.to_string(), exists().to_string());
+    assert_eq!(disk::read(f.target()).unwrap(), b"early");
+    assert_eq!(disk::read(f.part(&job)).unwrap(), f.bytes);
+
+    // Target appears between the re-check and the server-side rename; the
+    // no-clobber rename fails and is reported as the usual conflict.
+    let f = Fixture::new(true);
+    let s = link_plain(&f.remote, Fault::RaceRename).await;
+    let mut job = f.job();
+    job.attempt(&s, false, &|_, _, _| ()).await.unwrap();
+    let err = job.publish(&s).await.unwrap_err();
+    assert_eq!(err.to_string(), exists().to_string());
+    assert_eq!(disk::read(f.target()).unwrap(), b"raced");
+    assert_eq!(disk::read(f.part(&job)).unwrap(), f.bytes);
+}
+
+#[tokio::test]
+async fn ambiguous_rename_publication_is_not_retried() {
+    let f = Fixture::new(true);
+    let s = link_plain(&f.remote, Fault::PublishLost).await;
+    let mut job = f.job();
+    job.attempt(&s, false, &|_, _, _| ()).await.unwrap();
+    assert!(matches!(
+        job.publish(&s).await,
+        Err(SftpError::Transport(_))
+    ));
+    assert_eq!(disk::read(f.target()).unwrap(), f.bytes);
+}
+
+#[tokio::test]
+async fn upload_without_hardlink_recovers_at_zero() {
+    interrupted_on(true, true, false).await;
+}
+#[tokio::test]
+async fn upload_without_hardlink_recovers_mid_file() {
+    interrupted_on(true, false, false).await;
+}
+#[tokio::test]
+async fn download_from_server_without_hardlink() {
+    interrupted_on(false, false, false).await;
 }

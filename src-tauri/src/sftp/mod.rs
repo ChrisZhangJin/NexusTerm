@@ -985,6 +985,156 @@ mod tests {
         }
     }
 
+    /// Real OpenSSH upload through `SftpManager` against a server that does NOT
+    /// offer `hardlink@openssh.com`, so publication must use plain SSH_FXP_RENAME.
+    /// Start sshd with `Subsystem sftp /usr/lib/openssh/sftp-server -P hardlink`
+    /// (optionally also `posix-rename`). The SSH user must be able to write the
+    /// test's temp directory, which this test makes world-writable. Optionally set
+    /// `NEXUS_TEST_SFTP_KILL_CMD` to a shell command that kills the server's
+    /// sftp-server mid-upload to exercise reconnect + mid-file resume.
+    ///
+    /// ```text
+    /// NEXUS_TEST_SSH_KEY=/path/key NEXUS_TEST_SSH_PORT=2222 NEXUS_TEST_SSH_USER=me \
+    ///   xvfb-run -a cargo test --lib real_openssh_upload_without_hardlink -- --ignored
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs a local OpenSSH server with `sftp-server -P hardlink`"]
+    async fn real_openssh_upload_without_hardlink() {
+        use std::os::unix::fs::PermissionsExt;
+        use tauri::Listener;
+        let key = std::env::var("NEXUS_TEST_SSH_KEY").expect("set NEXUS_TEST_SSH_KEY");
+        let port = std::env::var("NEXUS_TEST_SSH_PORT")
+            .expect("set NEXUS_TEST_SSH_PORT")
+            .parse()
+            .expect("NEXUS_TEST_SSH_PORT must be a port number");
+        let username = std::env::var("NEXUS_TEST_SSH_USER").unwrap_or_else(|_| "root".into());
+        let kill = std::env::var("NEXUS_TEST_SFTP_KILL_CMD").ok();
+        let app = tauri::Builder::<tauri::Wry>::default()
+            .any_thread()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let manager = make_manager();
+        let dir = std::env::temp_dir().join(format!("nexus-sftp-nolink-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let req = ConnectRequest {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            username,
+            auth: Some(crate::ssh::session::AuthMethod::PrivateKey {
+                path: key,
+                passphrase: None,
+            }),
+            cols: 80,
+            rows: 24,
+            connect_timeout_secs: Some(5),
+            legacy_crypto: None,
+            config_id: None,
+            sidecar: None,
+        };
+        let progress = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let events = progress.clone();
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kill_once = killed.clone();
+        app.listen("nx://sftp/progress", move |ev| {
+            let p = serde_json::from_str::<serde_json::Value>(ev.payload()).unwrap();
+            if let Some(cmd) = &kill {
+                if p["transferId"] == "ul"
+                    && p["transferred"].as_u64().is_some_and(|n| n > 8 << 20)
+                    && !kill_once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(cmd)
+                        .status()
+                        .unwrap();
+                }
+            }
+            events.lock().push(p);
+        });
+        // ~23.4 MiB, deliberately not a multiple of the write chunk size.
+        let bytes: Vec<u8> = (0..23 * 1024 * 1024 + 417_123)
+            .map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let staging = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".nexusterm-sftp-")
+                })
+                .count()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(120), async {
+            manager
+                .connect(app.handle(), "test".into(), req)
+                .await
+                .unwrap();
+            assert!(
+                !manager
+                    .connection("test")
+                    .await
+                    .unwrap()
+                    .sftp
+                    .supports_hardlink(),
+                "server still advertises hardlink@openssh.com"
+            );
+            let (source, remote) = (path("source.bin"), path("remote.bin"));
+            tokio::fs::write(&source, &bytes).await.unwrap();
+            let n = manager
+                .upload("test", &source, &remote, "ul", app.handle())
+                .await
+                .unwrap();
+            assert_eq!(n, bytes.len() as u64);
+            assert!(
+                tokio::fs::read(&remote).await.unwrap() == bytes,
+                "uploaded bytes differ"
+            );
+            assert_eq!(staging(&dir), 0, "staging directory left behind");
+
+            // Same name again: refused, existing destination untouched.
+            let other = path("other.bin");
+            tokio::fs::write(&other, b"must not replace").await.unwrap();
+            let err = manager
+                .upload("test", &other, &remote, "ul2", app.handle())
+                .await
+                .unwrap_err();
+            eprintln!("same-name upload error: {err:?}");
+            assert!(
+                tokio::fs::read(&remote).await.unwrap() == bytes,
+                "destination was overwritten"
+            );
+            manager.close("test").await;
+        })
+        .await;
+        let leftovers = staging(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+        assert!(
+            leftovers <= 1,
+            "unexpected staging directories: {leftovers}"
+        );
+        let progress = progress.lock();
+        assert!(progress.iter().any(|p| p["transferId"] == "ul"
+            && p["phase"] == "transferring"
+            && p["transferred"].as_u64().is_some_and(|n| n > 0)));
+        if killed.load(std::sync::atomic::Ordering::SeqCst) {
+            let phases: Vec<_> = progress
+                .iter()
+                .filter(|p| p["transferId"] == "ul" && p["phase"] != "transferring")
+                .map(|p| format!("{}@{}", p["phase"], p["transferred"]))
+                .collect();
+            eprintln!("recovery phases: {phases:?}");
+            assert!(progress.iter().any(|p| p["transferId"] == "ul"
+                && p["phase"] == "resuming"
+                && p["transferred"].as_u64().is_some_and(|n| n > 0)));
+        }
+    }
+
     #[test]
     fn cancel_unknown_transfer_is_noop() {
         let mgr = make_manager();
