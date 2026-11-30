@@ -567,8 +567,13 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
   font-size: 11px;
   color: var(--text-dim);
   user-select: none;
+  /* 按底部栏自身宽度（而不是视口）收起：侧栏 / 分屏时同样生效 */
+  container: statusbar / inline-size;
+  min-width: 0;
 }
-.sb-status { display: flex; align-items: center; gap: 5px; }
+/* 默认谁都不许被挤压；只有主机文字与「采集中」提示可以收缩（省略号） */
+.statusbar > * { flex-shrink: 0; }
+.sb-status { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
 .sb-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-dim); }
 .sb-connected .sb-dot { background: var(--accent); }
 .sb-connecting .sb-dot { background: #e5c07b; }
@@ -576,10 +581,19 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
 .sb-connected { color: var(--accent); }
 .sb-error { color: var(--danger); }
 .sb-item { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 公网 IP：点击复制，双击重新查询 */
-.sb-ip { cursor: pointer; font-variant-numeric: tabular-nums; }
-.sb-ip:hover { color: var(--text); }
-.sb-spacer { flex: 1; }
+/* 主机 user@host：点击复制公网 IP（悬浮提示里看），双击重新查询；窄时先省略 */
+.statusbar > .sb-host {
+  flex: 0 1 auto; min-width: 40px; max-width: 320px;
+  font: inherit; color: inherit; background: none; border: none; padding: 0;
+  border-radius: 3px;
+}
+button.sb-host { cursor: pointer; }
+button.sb-host:hover { color: var(--text); }
+button.sb-host:focus-visible, .sb-settings-btn:focus-visible {
+  outline: 1px solid var(--accent); outline-offset: 1px;
+}
+.statusbar > .sb-spacer { flex: 1 1 0; min-width: 0; }
+.sb-sessions { white-space: nowrap; cursor: default; font-variant-numeric: tabular-nums; }
 
 /* 服务端心跳（keepalive@openssh.com）：每次心跳描一遍心电波形。
    静止时只留一条暗基线 —— 没有心跳就不假装有。 */
@@ -641,12 +655,14 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
 
 /* 远端资源指示（CPU / 内存 / 磁盘） */
 .sb-res {
-  display: flex; align-items: center; gap: 14px; min-width: 0;
+  display: flex; align-items: center; gap: 14px; min-width: 0; white-space: nowrap;
   padding-left: 12px;
   transition: opacity .3s;
 }
 .sb-res.stale { opacity: .55; }
 .sb-res-loading { gap: 6px; color: var(--text-dim); }
+/* 「采集资源… / 不可用」是纯文字，可以跟主机一起被挤成省略号 */
+.statusbar > .sb-res-loading { flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
 .sb-res-dot {
   width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
   animation: sb-blip 1.2s ease-out;
@@ -677,8 +693,6 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
 }
 @keyframes sb-sheen { to { left: 110%; } }
 .sb-meter-text { min-width: 34px; text-align: right; }
-.sb-meter-sub { color: var(--text-dim); }
-@media (max-width: 1100px) { .sb-meter-sub { display: none; } }
 
 /* 本机标识 / 暂停 */
 .sb-res-where {
@@ -697,17 +711,7 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
   transition: none !important;
 }
 
-/* 输出字符数 */
-.sb-count { font-variant-numeric: tabular-nums; cursor: default; }
-
-/* 当前会话 id：点击复制，外观跟其它 sb-item 一致，只是加个可点击提示 */
-.sb-id {
-  font: inherit; color: inherit; background: none; border: none; padding: 0;
-  cursor: pointer; max-width: 220px; overflow: hidden; text-overflow: ellipsis;
-}
-.sb-id:hover { color: var(--accent); }
-
-/* NUM / CAP 指示 */
+/* NUM / CAP 指示：只在开启时渲染 */
 .sb-lock {
   font-size: 10px; letter-spacing: .5px; font-weight: 600;
   padding: 0 4px; border-radius: 3px; line-height: 15px;
@@ -722,18 +726,35 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
 }
 .ctx-menu.sb-menu { min-width: 170px; }
 
-.sb-language {
-  flex: 0 0 auto;
-  height: 18px;
-  padding: 0 2px;
-  font: inherit;
-  color: inherit;
-  background: var(--bg-panel);
-  border: 1px solid transparent;
-  border-radius: 4px;
-  cursor: pointer;
+/* 设置菜单里的语言单选 */
+.sb-menu-label { padding: 4px 12px 2px; font-size: 11px; color: var(--text-dim); }
+.sb-check { color: var(--accent); margin-left: 20px; width: 10px; text-align: center; }
+.sb-lang-item.checked { color: var(--accent); }
+
+/* ——— 底部栏按宽度逐级收起 ———
+   顺序：先文字（主机省略号由 flex 负责、「N 在线」）→ 磁盘 → 内存 → 状态文字 / 心电 → CPU。
+   连接状态圆点、会话数、设置齿轮永远可见。 */
+@container statusbar (max-width: 960px) {
+  .sb-online { display: none; }
 }
-.sb-language:hover, .sb-language:focus-visible { border-color: var(--accent); }
+@container statusbar (max-width: 900px) {
+  .sb-meter-disk { display: none; }
+}
+@container statusbar (max-width: 760px) {
+  .sb-meter-mem { display: none; }
+  .sb-res-where { display: none; }
+}
+@container statusbar (max-width: 600px) {
+  /* 状态文字只在视觉上收起，读屏仍能读到 */
+  .sb-status-text {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+  }
+  .sb-ecg { display: none; }
+}
+@container statusbar (max-width: 470px) {
+  .sb-res { display: none; }
+}
 
 /* ——— 状态栏右下角「设置」齿轮 ——— */
 .sb-settings { position: relative; margin-left: 2px; }
@@ -749,8 +770,12 @@ html[data-fullscreen="1"] .tabbar { padding-left: 12px; }
 /* 菜单从底部栏往上开，贴着窗口下边缘不会被截断 */
 .ctx-menu.sb-settings-menu {
   position: absolute; bottom: calc(100% + 6px); right: 0; left: auto; top: auto;
-  min-width: 220px; z-index: 300;
+  min-width: min(220px, calc(100vw - 24px)); width: min(330px, calc(100vw - 24px)); z-index: 300;
+  max-height: calc(100vh - 36px); overflow-y: auto;
 }
+.sb-settings-menu .ctx-item { gap: 12px; }
+.sb-settings-menu .ctx-shortcut { white-space: normal; text-align: right; margin-left: 0; }
+.sb-settings-menu .ctx-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 /* ——— 设置窗口（外观 / 快捷键） ——— */
 .settings-modal { width: 460px; animation: nx-pop .16s ease-out; }

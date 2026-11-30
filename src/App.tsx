@@ -1731,6 +1731,12 @@ export default function App() {
         onMove={moveTab}
         agentOpen={agentOpen}
         onToggleAgent={() => setAgentOpen((v) => !v)}
+        onCopyId={(id) => {
+          api
+            .clipboardWrite(id)
+            .then(() => showToast(t("已复制会话 id", "Copied session id")))
+            .catch((e) => showToast(t("复制失败：{e}", "Copy failed: {e}", { e: String(e) })));
+        }}
         hostBadges={hostBadges}
       />
 

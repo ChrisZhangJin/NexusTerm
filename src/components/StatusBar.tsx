@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api, onTermPulse } from "../api";
-import { t, useLocale } from "../i18n";
-import LanguageSelect from "./LanguageSelect";
+import { setLocalePref, systemLocale, t, useLocale, useLocalePref } from "../i18n";
 import { setPrefs, usePrefs } from "../lib/prefs";
 import { getOutputCount } from "../lib/termRegistry";
 import { getExtras, isSidecarDenied, markCompat, updateExtras } from "../lib/sessionExtras";
+import { isMacOS } from "../lib/platform";
+import { fmtBytes, hostCopyTarget, hostTitle, languageOptions, sessionTitle, visibleLocks } from "../lib/statusBar";
 
 interface Props {
   /** 当前激活标签的状态 */
@@ -125,13 +126,6 @@ function parseStats(r: Record<string, string>): Stats {
   };
 }
 
-function fmtBytes(n: number): string {
-  const G = 1024 ** 3;
-  if (n >= 1024 * G) return `${(n / 1024 / G).toFixed(1)}T`;
-  if (n >= G) return `${(n / G).toFixed(1)}G`;
-  return `${(n / 1024 ** 2).toFixed(0)}M`;
-}
-
 /** 占用率分级：<60 正常，<85 偏高，否则告警 —— 决定进度条颜色 */
 const level = (pct: number) => (pct < 60 ? "ok" : pct < 85 ? "warn" : "crit");
 
@@ -165,22 +159,23 @@ function useTween(target: number | undefined, ms = 600, animate = true): number 
 function Meter({
   label,
   pct,
-  text,
   title,
+  className,
   pulse,
   animate,
 }: {
   label: string;
   pct: number | undefined;
-  text: string;
   title: string;
+  /** 用于容器宽度不够时按优先级收起（磁盘先、内存次之） */
+  className?: string;
   pulse: number;
   animate: boolean;
 }) {
   const shown = useTween(pct, 600, animate);
   const p = Math.max(0, Math.min(100, shown ?? 0));
   return (
-    <span className="sb-meter" title={title}>
+    <span className={`sb-meter${className ? ` ${className}` : ""}`} title={title}>
       <span className="sb-meter-label">{label}</span>
       <span className="sb-bar">
         <span
@@ -194,7 +189,6 @@ function Meter({
       <span className="sb-meter-text">
         {pct === undefined ? "—" : `${p.toFixed(pct < 10 ? 1 : 0)}%`}
       </span>
-      {text && <span className="sb-meter-sub">{text}</span>}
     </span>
   );
 }
@@ -203,28 +197,28 @@ function Meter({
 const publicIpCache = new Map<string, string | null>();
 
 /**
- * 当前主机的公网 IP：切到一个新主机时查一次（SSH 在远端经旁路通道问，本地在本机问），不轮询。
- * 点击复制，双击重新查询。兼容模式（堡垒机，不开旁路通道）不查。
+ * 主机：user@host，可聚焦的按钮。公网 IP 不再常驻底部栏，收进悬浮提示：
+ * 切到一个新主机时查一次（SSH 在远端经旁路通道问，本地在本机问），不轮询。
+ * 点击复制公网 IP（没查到就复制 user@host:port），双击重新查询。
+ * 兼容模式（堡垒机，不开旁路通道）或无采集目标时不查。
  */
-function PublicIp({
-  hostKey,
-  tabId,
-  local,
-  sessionId,
+function HostButton({
+  peer,
+  target,
   onNotify,
 }: {
-  hostKey: string;
-  tabId: string;
-  local: boolean;
-  sessionId?: string | null;
+  peer: string | null;
+  target: Props["statsTarget"];
   onNotify?: (msg: string) => void;
 }) {
   useLocale();
-  const [ip, setIp] = useState<string | null | undefined>(() => publicIpCache.get(hostKey));
+  const hostKey = target?.hostKey ?? "";
+  const [ip, setIp] = useState<string | null | undefined>(() => (target ? publicIpCache.get(hostKey) : undefined));
   const [busy, setBusy] = useState(false);
-  const compat = !local && getExtras(sessionId).compat;
+  const tabId = target?.tabId;
+  const ipEnabled = !!target && (target.local || !getExtras(target.sessionId).compat);
   const query = useCallback(async () => {
-    if (compat) return;
+    if (!tabId || !ipEnabled) return;
     setBusy(true);
     try {
       const r = await api.hostPublicIp(tabId);
@@ -236,43 +230,54 @@ function PublicIp({
     } finally {
       setBusy(false);
     }
-    // tabId 变了（同主机的另一个标签）不必重查：key 按主机
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostKey, compat]);
+  }, [hostKey, ipEnabled, tabId]);
   useEffect(() => {
-    if (!publicIpCache.has(hostKey)) void query();
-  }, [hostKey, query]);
-  if (compat) return null;
-  const where = local ? t("本机", "This machine") : t("这台主机", "This host");
+    if (!ipEnabled) return;
+    if (publicIpCache.has(hostKey)) setIp(publicIpCache.get(hostKey));
+    else void query();
+  }, [hostKey, ipEnabled, query]);
+
+  const shownIp = ipEnabled ? ip : undefined;
+  const copy = hostCopyTarget(peer, shownIp);
+  const title = hostTitle({ peer, local: !!target?.local, ip: shownIp, busy, ipEnabled });
+  const label = peer ?? (target?.local ? t("本地终端", "Local terminal") : "—");
+  if (!copy && !ipEnabled) {
+    return (
+      <span className="sb-item sb-host" title={title}>
+        {label}
+      </span>
+    );
+  }
   return (
-    <span
-      className="sb-item sb-ip"
-      title={
-        ip
-          ? t(
-              "{where}的公网 IP（出网时对外显示的地址）\n点击复制 · 双击重新查询",
-              "{where}: public IP (the address seen from outside)\nClick to copy · double-click to look up again",
-              { where }
-            )
-          : busy
-            ? t("正在查询公网 IP…", "Looking up public IP…")
-            : t(
-                "没查到{where}的公网 IP（可能不能出网，或没有 curl / wget）\n双击重新查询",
-                "{where}: couldn't find the public IP (no internet access, or no curl / wget)\nDouble-click to try again",
-                { where }
-              )
-      }
-      onClick={() => {
-        if (!ip) return;
+    <button
+      type="button"
+      className="sb-item sb-host"
+      aria-disabled={!copy && busy ? true : undefined}
+      title={title}
+      aria-label={title.replace(/\n/g, " · ")}
+      onClick={(e) => {
+        if (e.detail > 1) return;
+        if (!copy) {
+          if (!busy) void query();
+          return;
+        }
         void api
-          .clipboardWrite(ip)
-          .then(() => onNotify?.(t("已复制公网 IP {ip}", "Copied public IP {ip}", { ip })))
+          .clipboardWrite(copy.value)
+          .then(() =>
+            onNotify?.(
+              copy.kind === "ip"
+                ? t("已复制公网 IP {ip}", "Copied public IP {ip}", { ip: copy.value })
+                : t("已复制 {v}", "Copied {v}", { v: copy.value })
+            )
+          )
           .catch(() => {});
       }}
-      onDoubleClick={() => void query()}
+      onDoubleClick={() => {
+        if (!busy) void query();
+      }}
     >
-      {t("公网", "Public IP")} {busy && ip === undefined ? "…" : ip ?? "—"}
-    </span>
+      {label}
+    </button>
   );
 }
 
@@ -467,8 +472,8 @@ function ResourceMeters({
       {local && <span className="sb-res-where">{t("本机", "Local")}</span>}
       <Meter
         label="CPU"
+        className="sb-meter-cpu"
         pct={stats.cpuPct}
-        text={stats.cpus ? t("{n} 核", "{n} cores", { n: stats.cpus }) : ""}
         title={
           t("CPU：{n} 核，当前占用 {pct}%", "CPU: {n} cores, {pct}% in use", {
             n: stats.cpus ?? "?",
@@ -481,11 +486,7 @@ function ResourceMeters({
       <Meter
         label={t("内存", "Mem")}
         pct={memPct}
-        text={
-          stats.memTotal !== undefined && stats.memAvail !== undefined
-            ? t("可用 {a} / {b}", "{a} free / {b}", { a: fmtBytes(stats.memAvail), b: fmtBytes(stats.memTotal) })
-            : ""
-        }
+        className="sb-meter-mem"
         title={
           stats.memTotal !== undefined && stats.memAvail !== undefined
             ? t("内存：总量 {total}，可用 {free}，已用 {used}", "Memory: {total} total, {free} available, {used} used", {
@@ -501,11 +502,7 @@ function ResourceMeters({
       <Meter
         label={t("磁盘", "Disk")}
         pct={diskPct}
-        text={
-          stats.diskTotal !== undefined && stats.diskUsed !== undefined
-            ? `${fmtBytes(stats.diskUsed)} / ${fmtBytes(stats.diskTotal)}`
-            : ""
-        }
+        className="sb-meter-disk"
         title={
           stats.diskTotal !== undefined && stats.diskUsed !== undefined
             ? t("磁盘（{m}）：总量 {total}，已用 {used}", "Disk ({m}): {total} total, {used} used", {
@@ -520,19 +517,6 @@ function ResourceMeters({
       />
     </span>
   );
-}
-
-/** 1234 → 1,234；≥1 万用 K/M 缩写 */
-function fmtCount(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
-  if (n >= 10_000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K`;
-  return n.toLocaleString();
-}
-
-function fmtSize(n: number): string {
-  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${n} B`;
 }
 
 /** NumLock / CapsLock：浏览器拿不到初始状态，只能从下一次键盘/鼠标事件里读 */
@@ -592,12 +576,16 @@ export default function StatusBar({
   settingsOpen,
 }: Props) {
   useLocale();
+  const localePref = useLocalePref();
   const prefs = usePrefs();
   const locks = useLockKeys();
   const out = useOutputCount(activeTabId);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
+  const gearRef = useRef<HTMLButtonElement>(null);
+  const settingsPopupRef = useRef<HTMLDivElement>(null);
+  const languageLabelId = useId();
 
   // 设置菜单：点外 / Esc / 窗口失焦收起
   useEffect(() => {
@@ -605,7 +593,11 @@ export default function StatusBar({
     const down = (e: MouseEvent) => {
       if (!settingsMenuRef.current?.contains(e.target as Node)) setSettingsMenuOpen(false);
     };
-    const key = (e: KeyboardEvent) => e.key === "Escape" && setSettingsMenuOpen(false);
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      setSettingsMenuOpen(false);
+      if (settingsMenuRef.current?.contains(document.activeElement)) gearRef.current?.focus();
+    };
     const blur = () => setSettingsMenuOpen(false);
     document.addEventListener("mousedown", down);
     window.addEventListener("keydown", key);
@@ -615,6 +607,10 @@ export default function StatusBar({
       window.removeEventListener("keydown", key);
       window.removeEventListener("blur", blur);
     };
+  }, [settingsMenuOpen]);
+
+  useEffect(() => {
+    if (settingsMenuOpen) settingsPopupRef.current?.querySelector("button")?.focus();
   }, [settingsMenuOpen]);
 
   const pickSettings = (
@@ -676,25 +672,24 @@ export default function StatusBar({
 
   const live = prefs.liveMonitor;
 
+  const lockList = visibleLocks(locks, isMacOS());
+  const showOnline = connectedCount !== sessionCount;
+
   return (
     <footer className={`statusbar${live ? "" : " no-anim"}`}>
-      <span className={`sb-status sb-${status}`}>
+      {/* 左：连接状态 + 心电 + 主机。连接状态永远可见（窄宽度下只留圆点） */}
+      <span className={`sb-status sb-${status}`} title={LABEL[status]}>
         {status === "reconnecting" && live ? <span className="spinner sm" /> : <span className="sb-dot" />}
-        {LABEL[status]}
+        <span className="sb-status-text">{LABEL[status]}</span>
       </span>
       {status === "connected" && <Ecg beat={beat} lastBeat={lastBeat} source={beatSource} />}
-      <span className="sb-item">{peer ?? "—"}</span>
-      {statsTarget && (
-        <PublicIp
-          // 同一主机（含本机）的标签共享：切换标签不重查
-          key={`ip:${statsTarget.hostKey}`}
-          hostKey={statsTarget.hostKey}
-          tabId={statsTarget.tabId}
-          local={statsTarget.local}
-          sessionId={statsTarget.sessionId}
-          onNotify={onNotify}
-        />
-      )}
+      <HostButton
+        // 同一主机（含本机）的标签共享公网 IP：切换标签不重查
+        key={`host:${statsTarget?.hostKey ?? peer ?? "-"}`}
+        peer={peer}
+        target={statsTarget}
+        onNotify={onNotify}
+      />
       {prefs.showResources && statsTarget && (
         <ResourceMeters
           // 同一主机（含本机）的标签共享组件与数据：切换时不重采、不闪烁
@@ -709,81 +704,68 @@ export default function StatusBar({
         />
       )}
       <span className="sb-spacer" />
-      {activeTabId && (
+      {/* NUM / CAP：只在确知开启时出现；macOS 没有 NumLock，不显示 NUM */}
+      {lockList.map((k) => (
         <span
-          className="sb-item sb-count"
-          title={
-            t(
-              "当前终端累计输出 {n} 个字符（{size}）\n导出时仅包含缓冲区内的内容（最多 10000 行滚动历史），实际文件可能更小",
-              "This terminal has output {n} characters in total ({size})\nExports only include the buffer (up to 10,000 lines of scrollback), so the file may be smaller",
-              { n: out.chars.toLocaleString(), size: fmtSize(out.bytes) }
-            )
-          }
+          key={k}
+          className="sb-lock on"
+          title={k === "NUM" ? t("NumLock 已开启", "NumLock on") : t("CapsLock 已开启（大写）", "CapsLock on (uppercase)")}
         >
-          {t("字符", "Chars")} {fmtCount(out.chars)}
+          {k}
         </span>
-      )}
-      {activeTabId && (
-        <button
-          type="button"
-          className="sb-item sb-id"
-          title={t(
-            "当前会话 id（与 Agent 对话里引用的 target 是同一个值）点击复制",
-            "Current session id (the same value the Agent chat uses as target). Click to copy"
-          )}
-          onClick={() => {
-            api
-              .clipboardWrite(activeTabId)
-              .then(() => onNotify?.(t("已复制会话 id", "Copied session id")))
-              .catch((e) => onNotify?.(t("复制失败：{e}", "Copy failed: {e}", { e: String(e) })));
-          }}
-        >
-          ID {activeTabId}
-        </button>
-      )}
+      ))}
       <span
-        className={`sb-lock${locks?.num ? " on" : ""}`}
-        title={
-          locks
-            ? `NumLock ${locks.num ? t("已开启", "on") : t("已关闭", "off")}`
-            : t("按任意键后显示 NumLock 状态", "Press any key to show NumLock state")
-        }
-      >
-        NUM
-      </span>
-      <span
-        className={`sb-lock${locks?.cap ? " on" : ""}`}
-        title={
-          locks
-            ? `CapsLock ${locks.cap ? t("已开启（大写）", "on (uppercase)") : t("已关闭（小写）", "off (lowercase)")}`
-            : t("按任意键后显示 CapsLock 状态", "Press any key to show CapsLock state")
-        }
-      >
-        CAP
-      </span>
-      <span
-        className="sb-item"
-        title={t("已打开 {n} 个标签，其中 {c} 个在线", "{n} tab(s) open, {c} online", { n: sessionCount, c: connectedCount })}
+        className="sb-sessions"
+        title={sessionTitle({
+          sessionCount,
+          connectedCount,
+          output: activeTabId ? out : null,
+        })}
       >
         {t("{n} 会话", "{n} sessions", { n: sessionCount })}
-        {connectedCount !== sessionCount ? t("（{c} 在线）", " ({c} online)", { c: connectedCount }) : ""}
+        {showOnline && (
+          <span className="sb-online">{t("（{c} 在线）", " ({c} online)", { c: connectedCount })}</span>
+        )}
       </span>
 
-      <LanguageSelect compact />
       <div className="sb-settings" ref={settingsMenuRef}>
         <button
+          ref={gearRef}
+          type="button"
           className={`sb-settings-btn${settingsOpen || settingsMenuOpen ? " active" : ""}`}
           onClick={() => setSettingsMenuOpen((v) => !v)}
           title={t("设置", "Settings")}
+          aria-label={t("设置", "Settings")}
           aria-haspopup="menu"
           aria-expanded={settingsMenuOpen}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowDown") return;
+            e.preventDefault();
+            if (settingsMenuOpen) settingsPopupRef.current?.querySelector("button")?.focus();
+            else setSettingsMenuOpen(true);
+          }}
         >
           ⚙
         </button>
         {settingsMenuOpen && (
           <div
+            ref={settingsPopupRef}
             className="ctx-menu sb-settings-menu"
             role="menu"
+            onBlur={(e) => {
+              if (e.relatedTarget && !settingsMenuRef.current?.contains(e.relatedTarget)) setSettingsMenuOpen(false);
+            }}
+            onKeyDown={(e) => {
+              const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
+              if (!keys.includes(e.key)) return;
+              const items = Array.from(e.currentTarget.querySelectorAll("button"));
+              const i = items.indexOf(document.activeElement as HTMLButtonElement);
+              const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+                : (i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+              e.preventDefault();
+              items[next]?.focus();
+            }}
+            aria-label={t("设置", "Settings")}
             data-tauri-drag-region="false"
           >
             <button className="ctx-item" role="menuitem" onClick={() => pickSettings("appearance")}>
@@ -809,6 +791,29 @@ export default function StatusBar({
               {t("安全…", "Security…")}
               <span className="ctx-shortcut">{t("主密码 · 凭据加密", "Master password · credential encryption")}</span>
             </button>
+            <div className="ctx-sep" role="separator" />
+            <div className="sb-menu-label" id={languageLabelId}>
+              {t("语言", "Language")}
+            </div>
+            <div role="group" aria-labelledby={languageLabelId}>
+              {languageOptions(systemLocale(navigator.languages?.length ? navigator.languages : [navigator.language])).map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  className={`ctx-item sb-lang-item${localePref === o.value ? " checked" : ""}`}
+                  role="menuitemradio"
+                  aria-checked={localePref === o.value}
+                  lang={o.lang}
+                  onClick={() => {
+                    // 切语言不关菜单：立刻看到菜单本身换了语言，确认生效
+                    setLocalePref(o.value);
+                  }}
+                >
+                  <span>{o.label}</span>
+                  <span className="sb-check" aria-hidden="true">{localePref === o.value ? "✓" : ""}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>

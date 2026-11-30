@@ -29,6 +29,8 @@ interface Props {
   /** 右侧 AI 助手面板开关 */
   agentOpen: boolean;
   onToggleAgent: () => void;
+  /** 复制标签的会话 id（与 Agent 对话里引用的 target 同值）；底部栏不再常驻显示它 */
+  onCopyId?: (id: string) => void;
   /** 托管在等人的终端：console id（= tab.sessionId）→ 一行说明（见 lib/host 的 hostTabBadges） */
   hostBadges?: Record<string, string>;
 }
@@ -59,6 +61,7 @@ export default function TabBar({
   onToggleSessionPopup,
   agentOpen,
   onToggleAgent,
+  onCopyId,
   hostBadges,
 }: Props) {
   useLocale();
@@ -402,6 +405,18 @@ export default function TabBar({
             {t("重命名", "Rename")}
             <span className="ctx-shortcut">{t("双击标签", "Double-click tab")}</span>
           </button>
+          {onCopyId && (
+            <button
+              className="ctx-item"
+              title={`${ctxTab.id}\n${t(
+                "会话 ID 与 Agent 对话里引用的 target 是同一个值",
+                "The session ID is the same value the Agent chat uses as target"
+              )}`}
+              onClick={run(() => onCopyId(ctxTab.id))}
+            >
+              {t("复制会话 ID", "Copy session ID")}
+            </button>
+          )}
           <div className="ctx-sep" />
           <button className="ctx-item danger" onClick={run(() => onClose(ctxTab.id))}>
             {t("关闭标签", "Close tab")}
