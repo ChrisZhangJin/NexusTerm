@@ -180,6 +180,7 @@ export const api = {
     invoke<RemoteEntry[]>("sftp_list", { id, path }),
   renameLocal: (from: string, to: string) =>
     invoke<void>("rename_local", { from, to }),
+  deleteLocal: (path: string) => invoke<void>("delete_local", { path }),
   sftpHome: (id: string) => invoke<string>("sftp_home", { id }),
   sftpDownload: (id: string, remote: string, local: string, transferId: string) =>
     invoke<number>("sftp_download", { id, remote, local, transferId }),

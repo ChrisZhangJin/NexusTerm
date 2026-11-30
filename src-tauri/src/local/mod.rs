@@ -4,6 +4,7 @@
 //! 与 SSH 通道共用同一套事件协议（`…/data` 发 base64、`…/closed` 发退出码），
 //! 前端因此只需要按 kind 换 API，不需要两套渲染逻辑。
 
+pub mod delete;
 pub mod probe;
 
 use std::collections::HashMap;

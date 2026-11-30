@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as RMouseEvent, type MutableRefObject, type ReactNode } from "react";
+import { confirm as confirmNative } from "@tauri-apps/plugin-dialog";
 import { homeDir } from "@tauri-apps/api/path";
 import { api, onSftpProgress } from "../api";
 import { resolveAuth } from "../lib/auth";
@@ -9,6 +10,7 @@ import type { AuthMethod, RemoteEntry, SessionRecord } from "../types";
 import { kindIcon, viewableKind } from "../lib/viewable";
 import { nameMatcher } from "../lib/nameFilter";
 import { registerSftpActivity } from "../lib/sftpActivity";
+import { favoriteKey, updateLocalFavorites, useLocalFavorites } from "../lib/localFavorites";
 import { t, useLocale } from "../i18n";
 
 export function formatSize(n: number): string {
@@ -151,6 +153,7 @@ interface PaneProps {
   onContext?: (e: RMouseEvent, entry: RemoteEntry | null) => void;
   /** 每递增一次就打开一次搜索框（右键菜单「搜索」用） */
   findToken: number;
+  headerExtra?: ReactNode;
   children?: ReactNode;
 }
 
@@ -311,6 +314,7 @@ function Pane({
   onNavigate,
   onContext,
   findToken,
+  headerExtra,
   children,
 }: PaneProps) {
   useLocale();
@@ -368,6 +372,7 @@ function Pane({
       <div className="fm-pane-head">
         <strong>{title}</strong>
         <PathInput path={path} onNavigate={onNavigate} />
+        {headerExtra}
         <button className="btn-row" onClick={onUp} title={t("上级目录", "Parent folder")}>
           ↑
         </button>
@@ -440,8 +445,15 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   // 第二个面板的 sftp_connect 会直接覆盖第一个在后端 map 里的同名条目，
   // 之后随便哪个面板一关（sftp_close）就把另一个也带断了（"会话不存在"）。
   useLocale();
-  const sftpId = `sftp-${tabId}`;
-  const readyRef = useRef(false);
+  // An instance suffix also isolates a panel reopened while its previous connection is closing.
+  const [sftpId] = useState(() => `sftp-${tabId}-${crypto.randomUUID()}`);
+  const connectionRef = useRef<"connecting" | "ready" | "error">("connecting");
+  const connectionEpochRef = useRef(0);
+  const [connectAttempt, setConnectAttempt] = useState(0);
+  // Saved transfer paths belong to this host/user, even if the session is edited later.
+  const connectionSession = useRef(session);
+  const passphraseRef = useRef(passphrase);
+  passphraseRef.current = passphrase;
   const homeRef = useRef("/");
   const getCwdRef = useRef(getCwd);
   getCwdRef.current = getCwd;
@@ -456,6 +468,11 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   const [localBusy, setLocalBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localSel, setLocalSel] = useState<string | null>(null);
+  const [localDeleteBusy, setLocalDeleteBusy] = useState(false);
+  const localDeleteBusyRef = useRef(false);
+  const favorites = useLocalFavorites();
+  const [favoritesOpen, setFavoritesOpen] = useState(false);
+  const favoritesRef = useRef<HTMLDivElement>(null);
 
   const [remotePath, setRemotePath] = useState(".");
   const [remoteEntries, setRemoteEntries] = useState<RemoteEntry[]>([]);
@@ -503,16 +520,18 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   /** 不属于「传输」的一次性提示（新建目录失败、路径跳转失败……） */
   const [transferMsg, setTransferMsg] = useState<string | null>(null);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const transfersRef = useRef(transfers);
+  transfersRef.current = transfers;
+  // Update before invoking IPC, not after React commits, so a reconnect cannot race a start.
+  const runningRef = useRef(new Set<string>());
   /** 正在等取消生效的 id：取消是异步的（要等拷贝循环下一轮才检查标志），
    *  这段等待期里后端返回的还是「失败」，不是「已取消」——靠这个集合纠正状态。 */
   const cancelingRef = useRef<Set<string>>(new Set());
   // 登记传输活动，App 关标签前据此确认
-  const activityRef = useRef({ running: 0, queued: 0 });
-  activityRef.current = {
-    running: transfers.filter((t) => t.status === "running").length,
-    queued: transfers.filter((t) => t.status === "queued").length,
-  };
-  useEffect(() => registerSftpActivity(tabId, () => activityRef.current), [tabId]);
+  useEffect(() => registerSftpActivity(tabId, () => ({
+    running: runningRef.current.size,
+    queued: transfersRef.current.filter((tf) => tf.status === "queued").length,
+  })), [tabId]);
 
   useEffect(() => {
     const sub = onSftpProgress(({ transferId, transferred, total }) => {
@@ -522,7 +541,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
         !prev.some((t) => t.id === transferId)
           ? prev
           : prev.map((t) => {
-              if (t.id !== transferId) return t;
+              if (t.id !== transferId || t.status !== "running") return t;
               const now = Date.now();
               const dt = (now - t.lastSampleAt) / 1000;
               const speed = dt > 0.2 ? (transferred - t.lastSampleBytes) / dt : t.speed;
@@ -543,10 +562,11 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   /** 本地 / 远端文件列表右键菜单（entry 为 null = 点在空白处） */
   const [ctx, setCtx] = useState<PaneCtx | null>(null);
   /** 传输行右键菜单 */
-  const [transferCtx, setTransferCtx] = useState<{ x: number; y: number; transfer: Transfer } | null>(null);
+  const [transferMenu, setTransferCtx] = useState<{ x: number; y: number; id: string } | null>(null);
+  const contextTransfer = transferMenu && transfers.find((tf) => tf.id === transferMenu.id);
   const transferCtxRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!transferCtx) return;
+    if (!transferMenu) return;
     const hide = (e: MouseEvent) => {
       if (transferCtxRef.current?.contains(e.target as Node)) return;
       setTransferCtx(null);
@@ -561,7 +581,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
       document.removeEventListener("mousedown", hide);
       document.removeEventListener("keydown", esc);
     };
-  }, [transferCtx]);
+  }, [transferMenu]);
   const ctxRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!ctx) return;
@@ -581,46 +601,78 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     };
   }, [ctx]);
 
+  useEffect(() => {
+    if (!favoritesOpen) return;
+    const hide = (e: MouseEvent) => {
+      if (!favoritesRef.current?.contains(e.target as Node)) setFavoritesOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setFavoritesOpen(false);
+    document.addEventListener("mousedown", hide);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", hide);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [favoritesOpen]);
+
+  const updateFavorite = (path: string, remove: boolean) => {
+    try {
+      updateLocalFavorites(path, remove);
+      setTransferMsg(null);
+    } catch (e) {
+      setTransferMsg(t("无法保存常用目录：{e}", "Couldn't save favorites: {e}", { e: String(e) }));
+    }
+  };
+  const isFavorite = !!localPath && favorites.some((p) => favoriteKey(p, isWindows()) === favoriteKey(localPath, isWindows()));
+
+  const localRequestRef = useRef(0);
   const loadLocal = useCallback(async (p: string) => {
+    const request = ++localRequestRef.current;
     setLocalBusy(true);
     setLocalError(null);
     try {
-      setLocalEntries(await api.listLocalDir(p));
+      const list = await api.listLocalDir(p);
+      if (request === localRequestRef.current) setLocalEntries(list);
     } catch (e) {
+      if (request !== localRequestRef.current) return;
       setLocalError(String(e));
       setLocalEntries([]);
     } finally {
-      setLocalBusy(false);
+      if (request === localRequestRef.current) setLocalBusy(false);
     }
   }, []);
 
   const loadRemote = useCallback(async (p: string) => {
+    const epoch = connectionEpochRef.current;
     setRemoteBusy(true);
     setRemoteError(null);
     try {
-      setRemoteEntries(await api.sftpList(sftpId, p));
+      const list = await api.sftpList(sftpId, p);
+      if (epoch === connectionEpochRef.current) setRemoteEntries(list);
     } catch (e) {
+      if (epoch !== connectionEpochRef.current) return;
       setRemoteError(String(e));
       setRemoteEntries([]);
     } finally {
-      setRemoteBusy(false);
+      if (epoch === connectionEpochRef.current) setRemoteBusy(false);
     }
   }, [sftpId]);
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      // 与建连并行去问终端在哪个目录，不拖慢连接
-      const cwdAsk = (getCwdRef.current?.() ?? Promise.resolve(undefined)).catch(() => undefined);
+    const session = connectionSession.current;
+    const passphrase = passphraseRef.current;
+    const reconnecting = connectAttempt > 0;
+    void (async () => {
+      // On initial open follow the terminal; on reconnect keep the file manager's directory.
+      const cwdAsk = reconnecting
+        ? Promise.resolve(remotePathRef.current)
+        : (getCwdRef.current?.() ?? Promise.resolve(undefined)).catch(() => undefined);
       try {
-        // 凭据只是「独立连一条」时才需要。拿不到也先往下走：
-        // 只要这台机器的终端标签还连着的，后端会复用它，不必再认证。
-        let auth: AuthMethod | undefined;
-        try {
-          auth = await resolveAuth(session, passphrase);
-        } catch {
-          auth = undefined;
-        }
+        if (reconnecting) await api.sftpClose(sftpId);
+        // Credentials are only required when a connection cannot be shared.
+        const auth: AuthMethod | undefined = await resolveAuth(session, passphrase).catch(() => undefined);
+        if (cancelled) return;
         await api.sftpConnect(sftpId, {
           host: session.host,
           port: session.port,
@@ -629,15 +681,15 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
           cols: 80,
           rows: 24,
           connectTimeoutSecs: normalizeTimeout(session.connectTimeout),
-          // 有已连着的终端标签时，后端直接在那条连接上开 sftp 子系统，
-          // 不再走一次认证（OTP 服务器就不会再弹验证码）。
-          // 设置里关掉「复用已登录连接」时传 undefined，强制独立拨号。
           configId: getPrefs().shareSftpConnection ? session.id : undefined,
         });
-        if (cancelled) return;
+        if (cancelled) {
+          // Close again if the panel disappeared before the backend registered this session.
+          await api.sftpClose(sftpId);
+          return;
+        }
         const home = await api.sftpHome(sftpId);
         if (cancelled) return;
-        // 终端当前目录列得出来就直接落在那里；列不出（已删 / 无权限）退回家目录
         const cwd = await cwdAsk;
         if (cancelled) return;
         let start = home;
@@ -646,23 +698,28 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
           try {
             first = await api.sftpList(sftpId, cwd);
             start = cwd;
-          } catch {
-            first = undefined;
+          } catch (e) {
+            if (!cancelled && reconnecting) {
+              setTransferMsg(t("无法返回远端目录「{p}」：{e}", "Couldn't return to remote folder \"{p}\": {e}", { p: cwd, e: String(e) }));
+            }
           }
           if (cancelled) return;
         }
-        readyRef.current = true;
         homeRef.current = home;
         setRemotePath(start);
-        setStatus("ready");
+        setRemoteSel(null);
         if (first) {
           setRemoteEntries(first);
           setRemoteError(null);
         } else {
           await loadRemote(home);
         }
+        if (cancelled) return;
+        connectionRef.current = "ready";
+        setStatus("ready");
       } catch (e) {
         if (cancelled) return;
+        connectionRef.current = "error";
         setStatus("error");
         setStatusMsg(toFriendlyError(e).message);
       }
@@ -670,7 +727,18 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     return () => {
       cancelled = true;
     };
-  }, [sftpId, session, loadRemote]);
+  }, [sftpId, connectAttempt, loadRemote]);
+
+  const reconnectSftp = () => {
+    if (connectionRef.current === "connecting" || runningRef.current.size > 0) return;
+    connectionRef.current = "connecting";
+    connectionEpochRef.current++;
+    setRemoteBusy(false);
+    setStatus("connecting");
+    setStatusMsg("");
+    setTransferMsg(null);
+    setConnectAttempt((n) => n + 1);
+  };
 
   // 面板已开着时再从终端点一次「SFTP 文件管理」：远端栏跟到终端当前目录
   const lastNavRef = useRef(navToken);
@@ -687,68 +755,82 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
 
   // 本地面板从家目录起步。取不到时 Windows 退回盘符根，而不是 POSIX 的 `/`
   useEffect(() => {
-    homeDir()
-      .then(setLocalPath)
-      .catch(() => setLocalPath(isWindows() ? "C:\\" : "/"));
-  }, []);
-
-  useEffect(() => {
-    if (!localPath) return;
-    loadLocal(localPath);
-  }, [localPath, loadLocal]);
+    let cancelled = false;
+    const request = localRequestRef.current;
+    void homeDir().catch(() => isWindows() ? "C:\\" : "/").then((path) => {
+      if (cancelled || request !== localRequestRef.current) return;
+      localPathRef.current = path;
+      setLocalPath(path);
+      void loadLocal(path);
+    });
+    return () => { cancelled = true; };
+  }, [loadLocal]);
 
   useEffect(
     () => () => {
-      if (readyRef.current) api.sftpClose(sftpId).catch(() => {});
+      void api.sftpClose(sftpId).catch(() => {});
     },
     [sftpId]
   );
 
   /** 本地路径栏跳转：先试列目录，成功才切换 */
   const gotoLocal = async (p: string): Promise<boolean> => {
+    const request = ++localRequestRef.current;
+    setLocalBusy(true);
     try {
       const list = await api.listLocalDir(p);
+      if (request !== localRequestRef.current) return false;
+      setTransferMsg(null);
       setLocalSel(null);
       setLocalEntries(list);
       setLocalError(null);
+      localPathRef.current = p;
       setLocalPath(p);
       return true;
     } catch (e) {
-      setTransferMsg(t("无法打开本地路径「{p}」：{e}", "Can't open local path \"{p}\": {e}", { p, e: String(e) }));
+      if (request === localRequestRef.current) {
+        setTransferMsg(t("无法打开本地路径「{p}」：{e}", "Can't open local path \"{p}\": {e}", { p, e: String(e) }));
+      }
       return false;
+    } finally {
+      if (request === localRequestRef.current) setLocalBusy(false);
     }
   };
 
   /** 远端路径栏跳转：支持 ~ / ~/xxx 与相对路径（相对当前目录） */
   const gotoRemote = async (raw: string): Promise<boolean> => {
-    if (status !== "ready") return false;
+    if (connectionRef.current !== "ready") return false;
+    const epoch = connectionEpochRef.current;
     let p = raw;
     if (p === "~" || p.startsWith("~/")) p = homeRef.current + p.slice(1);
     else if (!p.startsWith("/")) p = joinPath(remotePath, p);
     p = normalizeRemote(p);
     try {
       const list = await api.sftpList(sftpId, p);
+      if (epoch !== connectionEpochRef.current) return false;
       setRemoteSel(null);
       setRemoteEntries(list);
       setRemoteError(null);
       setRemotePath(p);
       return true;
     } catch (e) {
-      setTransferMsg(t("无法打开远端路径「{p}」：{e}", "Can't open remote path \"{p}\": {e}", { p, e: String(e) }));
+      if (epoch === connectionEpochRef.current) {
+        setTransferMsg(t("无法打开远端路径「{p}」：{e}", "Can't open remote path \"{p}\": {e}", { p, e: String(e) }));
+      }
       return false;
     }
   };
 
   const enterLocal = (e: RemoteEntry) => {
     if (e.isDir) {
-      setLocalSel(null);
-      setLocalPath(e.path);
+      void gotoLocal(e.path);
     } else {
       transferEntry("local", e, false);
     }
   };
 
   const enterRemote = (e: RemoteEntry) => {
+    if (connectionRef.current !== "ready") return;
     if (e.isDir) {
       setRemoteSel(null);
       setRemotePath(e.path);
@@ -759,7 +841,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     }
   };
 
-  /** 上传/下载共用。传入的 `id` 会按 id 去重替换已有行，使「重试」在原行上重开而不是另起一条。 */
+  /** A retry replaces the old row but gets a fresh IPC id to isolate late progress/cancel events. */
   const runTransfer = (
     kind: "upload" | "download",
     name: string,
@@ -767,8 +849,11 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     remote: string,
     size: number,
     id: string,
-    viaQueue = false
+    viaQueue = false,
+    replaceId = id
   ) => {
+    if (connectionRef.current !== "ready" || runningRef.current.has(id)) return;
+    runningRef.current.add(id);
     setTransfers((prev) => [
       {
         id,
@@ -785,23 +870,27 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
         lastSampleBytes: 0,
         speed: 0,
       },
-      ...prev.filter((t) => t.id !== id),
+      ...prev.filter((t) => t.id !== replaceId),
     ]);
     const run = kind === "upload" ? api.sftpUpload(sftpId, local, remote, id) : api.sftpDownload(sftpId, remote, local, id);
-    run
-      .then((n) => {
+    run.then(
+      (n) => {
+        runningRef.current.delete(id);
+        cancelingRef.current.delete(id);
         setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, status: "done", transferred: n, size: n } : t)));
         if (kind === "upload") void loadRemote(remotePathRef.current);
         else void loadLocal(localPathRef.current);
-      })
-      .catch((e) => {
+      },
+      (e) => {
+        runningRef.current.delete(id);
         const wasCanceling = cancelingRef.current.delete(id);
         setTransfers((prev) =>
           prev.map((t) =>
             t.id === id ? { ...t, status: wasCanceling ? "canceled" : "error", error: wasCanceling ? undefined : String(e) } : t
           )
         );
-      });
+      }
+    );
   };
 
   const doUpload = async () => {
@@ -862,16 +951,37 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   // 而且要等手动「传输」的那些也结束——排队就是排在所有正在传的后面
   useEffect(() => {
     if (status !== "ready") return;
-    if (transfers.some((t) => t.status === "running")) return;
+    if (runningRef.current.size > 0) return;
     const next = [...transfers].reverse().find((t) => t.status === "queued");
     if (next) runTransfer(next.kind, next.name, next.localPath, next.remotePath, next.size, next.id, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transfers, status]);
 
-  const retryTransfer = (t: Transfer) => {
+  const retryTransfer = async (tf: Transfer) => {
     setTransferCtx(null);
-    // 复用同一个 id：重试是在这一行上重新开始，不是另起一条新记录
-    runTransfer(t.kind, t.name, t.localPath, t.remotePath, t.size, t.id);
+    const canRetry = () =>
+      connectionRef.current === "ready" && transfersRef.current.some((row) => row.id === tf.id &&
+        (row.status === "error" || row.status === "canceled"));
+    if (!canRetry() || runningRef.current.size > 0) return;
+    const dest = tf.kind === "upload" ? tf.remotePath : tf.localPath;
+    try {
+      const ok = await confirmNative(t(
+        "从 0 B 重新传输「{name}」？已有的目标文件将被覆盖：\n{dest}",
+        "Restart \"{name}\" from 0 B? This will overwrite any existing destination file:\n{dest}",
+        { name: tf.name, dest }
+      ), { kind: "warning", okLabel: t("从头重试", "Retry from start"), cancelLabel: t("取消", "Cancel") });
+      if (!ok || !canRetry()) return;
+      if (runningRef.current.size > 0) {
+        setTransferMsg(t("请等待正在进行的传输结束后再重试。", "Wait for active transfers to finish before retrying."));
+        return;
+      }
+      setTransferMsg(null);
+      // Claim the old id synchronously so confirmations can't start two attempts for one row.
+      transfersRef.current = transfersRef.current.filter((row) => row.id !== tf.id);
+      runTransfer(tf.kind, tf.name, tf.localPath, tf.remotePath, tf.size, crypto.randomUUID(), false, tf.id);
+    } catch (e) {
+      setTransferMsg(t("无法重试：{e}", "Couldn't retry: {e}", { e: String(e) }));
+    }
   };
 
   const cancelTransfer = (t: Transfer) => {
@@ -879,7 +989,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
       setTransfers((prev) => prev.map((x) => (x.id === t.id ? { ...x, status: "canceled" } : x)));
       return;
     }
-    if (t.status !== "running") return;
+    if (t.status !== "running" || !runningRef.current.has(t.id)) return;
     cancelingRef.current.add(t.id);
     void api.sftpCancelTransfer(t.id).catch(() => {});
   };
@@ -902,6 +1012,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   /** 在新窗口中浏览：md / html 渲染，图片/音视频播放，配置文件高亮 */
   const doView = async (entry: RemoteEntry) => {
     setCtx(null);
+    if (connectionRef.current !== "ready") return;
     setTransferMsg(t("正在打开「{name}」…", "Opening \"{name}\"…", { name: entry.name }));
     try {
       await api.viewerOpenSftp(
@@ -970,6 +1081,30 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     }
   };
 
+  const doDeleteLocal = async (src: RemoteEntry) => {
+    setCtx(null);
+    if (localDeleteBusyRef.current) return;
+    localDeleteBusyRef.current = true;
+    setLocalDeleteBusy(true);
+    try {
+      const ok = await confirmNative(t(
+        "永久删除此本地项目？删除后无法撤销，仅可删除空文件夹。\n\n{path}",
+        "Permanently delete this local item? This cannot be undone. Only empty folders can be deleted.\n\n{path}",
+        { path: src.path }
+      ), { kind: "warning", okLabel: t("永久删除", "Delete Permanently"), cancelLabel: t("取消", "Cancel") });
+      if (!ok) return;
+      setTransferMsg(null);
+      await api.deleteLocal(src.path);
+      setLocalSel((selected) => selected === src.path ? null : selected);
+      await loadLocal(localPathRef.current);
+    } catch (e) {
+      setTransferMsg(t("无法删除本地项目：{e}", "Couldn't delete the local item: {e}", { e: String(e) }));
+    } finally {
+      localDeleteBusyRef.current = false;
+      setLocalDeleteBusy(false);
+    }
+  };
+
   const copyRemotePath = async (p: string) => {
     try {
       await api.clipboardWrite(p);
@@ -998,6 +1133,14 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
               ? t("连接中…", "Connecting…")
               : statusMsg || t("失败", "Failed")}
         </span>
+        <button
+          className="btn"
+          onClick={reconnectSftp}
+          disabled={status === "connecting" || runningRef.current.size > 0}
+          title={t("没有正在传输的文件时，可先重连 SFTP，再重试失败的传输", "If the connection has dropped, wait for active transfers to finish, reconnect SFTP, then retry failed transfers")}
+        >
+          {t("重连 SFTP", "Reconnect SFTP")}
+        </button>
         <button className="btn" onClick={onClose}>
           {t("关闭", "Close")}
         </button>
@@ -1013,10 +1156,57 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
           selected={localSel}
           onSelect={(e) => setLocalSel(e.path)}
           onActivate={enterLocal}
-          onUp={() => setLocalPath(parentLocal(localPath))}
+          onUp={() => void gotoLocal(parentLocal(localPath))}
           onNavigate={gotoLocal}
           onContext={(ev, entry) => openPaneCtx("local", ev, entry)}
           findToken={localFind}
+          headerExtra={
+            <div className="fm-favorites" ref={favoritesRef}>
+              <button
+                className="btn-row"
+                aria-expanded={favoritesOpen}
+                onClick={() => setFavoritesOpen((open) => !open)}
+                title={t("本地常用目录", "Local favorites")}
+              >
+                ★ {t("常用", "Favorites")}
+              </button>
+              {favoritesOpen && (
+                <div className="fm-favorites-menu">
+                  <button
+                    className="ctx-item"
+                    disabled={!localPath || isFavorite || localBusy || !!localError}
+                    onClick={() => updateFavorite(localPath, false)}
+                  >
+                    {isFavorite ? t("当前目录已在常用中", "Current folder is already a favorite") : t("收藏当前目录", "Save current folder")}
+                  </button>
+                  <div className="ctx-sep" />
+                  {favorites.length === 0 && <div className="fm-favorites-empty">{t("还没有常用目录", "No favorites yet")}</div>}
+                  {favorites.map((p) => (
+                    <div key={favoriteKey(p, isWindows())} className="fm-favorite-row">
+                      <button
+                        className="ctx-item fm-favorite-path"
+                        title={p}
+                        onClick={async () => {
+                          setFavoritesOpen(false);
+                          await gotoLocal(p);
+                        }}
+                      >
+                        {p}
+                      </button>
+                      <button
+                        className="btn-row"
+                        aria-label={t("移除常用目录 {p}", "Remove favorite {p}", { p })}
+                        title={t("从常用中移除", "Remove from favorites")}
+                        onClick={() => updateFavorite(p, true)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          }
         >
           <button className="btn" onClick={doUpload} disabled={status !== "ready"}>
             {t("上传 →", "Upload →")}
@@ -1036,6 +1226,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
           onSelect={(e) => setRemoteSel(e.path)}
           onActivate={enterRemote}
           onUp={() => {
+            if (connectionRef.current !== "ready") return;
             const p = parentPath(remotePath);
             setRemotePath(p);
             loadRemote(p);
@@ -1066,7 +1257,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
         </Pane>
       </div>
 
-      {transferMsg && <div className="fm-transfer">{transferMsg}</div>}
+      {transferMsg && <div className="fm-transfer" role="status">{transferMsg}</div>}
 
       {transfers.length > 0 && (
         <div
@@ -1106,7 +1297,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
                     setTransferCtx({
                       x: Math.min(ev.clientX, window.innerWidth - 180),
                       y: Math.min(ev.clientY, window.innerHeight - 200),
-                      transfer: tf,
+                      id: tf.id,
                     });
                   }}
                 >
@@ -1143,6 +1334,14 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
                   </span>
                   <span className="fm-xfer-speed">{tf.status === "running" ? `${formatSize(tf.speed)}/s` : "—"}</span>
                   <span className="fm-xfer-eta">{formatEta(tf)}</span>
+                  {tf.status === "error" && (
+                    <div className="fm-xfer-error" role="status">
+                      <span>{tf.error || t("未知错误", "Unknown error")}</span>
+                      <button className="btn" disabled={status !== "ready" || runningRef.current.size > 0} onClick={() => void retryTransfer(tf)}>
+                        {t("从头重试", "Retry from start")}
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1150,13 +1349,13 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
         </div>
       )}
 
-      {transferCtx && (
-        <div ref={transferCtxRef} className="ctx-menu" style={{ left: transferCtx.x, top: transferCtx.y }}>
+      {transferMenu && contextTransfer && (
+        <div ref={transferCtxRef} className="ctx-menu" style={{ left: transferMenu.x, top: transferMenu.y }}>
           <button
             className="ctx-item"
-            disabled={transferCtx.transfer.status !== "running" && transferCtx.transfer.status !== "queued"}
+            disabled={contextTransfer.status !== "running" && contextTransfer.status !== "queued"}
             onClick={() => {
-              cancelTransfer(transferCtx.transfer);
+              cancelTransfer(contextTransfer);
               setTransferCtx(null);
             }}
           >
@@ -1165,26 +1364,28 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
           <button
             className="ctx-item"
             disabled={
-              transferCtx.transfer.status === "running" ||
-              transferCtx.transfer.status === "queued" ||
-              transferCtx.transfer.status === "done"
+              status !== "ready" ||
+              runningRef.current.size > 0 ||
+              contextTransfer.status === "running" ||
+              contextTransfer.status === "queued" ||
+              contextTransfer.status === "done"
             }
-            onClick={() => retryTransfer(transferCtx.transfer)}
+            onClick={() => void retryTransfer(contextTransfer)}
           >
-            {t("重试", "Retry")}
+            {t("从头重试", "Retry from start")}
           </button>
           <button
             className="ctx-item"
-            onClick={() => void revealLocal(transferCtx.transfer.localPath)}
+            onClick={() => void revealLocal(contextTransfer.localPath)}
           >
             {t("在资源管理器中打开", "Show in folder")}
           </button>
           <div className="ctx-sep" />
           <button
             className="ctx-item"
-            disabled={transferCtx.transfer.status === "running"}
+            disabled={contextTransfer.status === "running"}
             onClick={() => {
-              removeTransfer(transferCtx.transfer.id);
+              removeTransfer(contextTransfer.id);
               setTransferCtx(null);
             }}
           >
@@ -1233,7 +1434,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
             {remote && entry && !entry.isDir && (
               <button
                 className="ctx-item"
-                disabled={!viewableKind(entry.name)}
+                disabled={status !== "ready" || !viewableKind(entry.name)}
                 title={
                   viewableKind(entry.name)
                     ? t("在新窗口中查看", "View in a new window")
@@ -1312,6 +1513,11 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
                   if (entry) void doDelete(entry);
                 }}
               >
+                {t("删除", "Delete")}
+              </button>
+            )}
+            {!remote && entry && (
+              <button className="ctx-item danger" disabled={localDeleteBusy || localBusy} onClick={() => void doDeleteLocal(entry)}>
                 {t("删除", "Delete")}
               </button>
             )}

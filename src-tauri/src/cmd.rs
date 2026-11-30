@@ -924,10 +924,22 @@ pub async fn rename_local(from: String, to: String) -> Result<(), String> {
         .map_err(|e| crate::tr!("重命名失败: {}", "Rename failed: {}", e))
 }
 
+/// Permanently remove one local file, link, or empty directory.
+#[tauri::command]
+pub async fn delete_local(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::local::delete::delete_item(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// 读取目录内容。`list_local_dir` 与非 Windows 的 `list_drives` 共用；
 /// 独立成函数是为了避免两者互相调用形成 async 递归环（编译器报 E0733）。
 async fn read_dir_entries(expanded: String) -> Result<Vec<RemoteEntry>, String> {
-    let mut dir = tokio::fs::read_dir(&expanded)
+    // Row actions must use a full path, even if the path bar used a relative
+    // one. Make it absolute without resolving symlinks.
+    let base = std::path::absolute(&expanded)
+        .map_err(|e| crate::tr!("无效的本地路径 {}: {}", "Invalid local path {}: {}", expanded, e))?;
+    let mut dir = tokio::fs::read_dir(&base)
         .await
         .map_err(|e| crate::tr!("无法读取目录 {}: {}", "Cannot read folder {}: {}", expanded, e))?;
 
@@ -943,12 +955,7 @@ async fn read_dir_entries(expanded: String) -> Result<Vec<RemoteEntry>, String> 
             Err(_) => continue,
         };
         let is_dir = meta.is_dir();
-        // 用 PathBuf 而不是手拼分隔符：Windows 本地路径是 `C:\Users\…`，
-        // 硬写 `/` 会让上级目录按钮与双击进入目录都算错。
-        let full = std::path::Path::new(&expanded)
-            .join(&name)
-            .to_string_lossy()
-            .to_string();
+        let full = entry.path().to_string_lossy().into_owned();
         let mtime = meta
             .modified()
             .ok()

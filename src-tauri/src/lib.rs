@@ -275,6 +275,7 @@ pub fn run() {
             cmd::totp_preview,
             cmd::list_local_dir,
             cmd::rename_local,
+            cmd::delete_local,
             cmd::sftp_connect,
             cmd::sftp_list,
             cmd::sftp_home,
