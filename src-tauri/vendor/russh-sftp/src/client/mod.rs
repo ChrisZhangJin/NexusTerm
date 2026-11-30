@@ -118,13 +118,17 @@ where
     runtime::spawn(async move {
         loop {
             select! {
-                Some(data) = rx.recv() => {
+                data = rx.recv() => {
+                    let Some(data) = data else { break };
                     if data.is_empty() {
                         let _ = wr.shutdown().await;
                         break;
                     }
 
-                    let _ = wr.write_all(&data[..]).await;
+                    select! {
+                        result = wr.write_all(&data[..]) => if result.is_err() { break },
+                        _ = wc.cancelled() => break,
+                    }
                 },
                 _ = wc.cancelled() => break,
             }

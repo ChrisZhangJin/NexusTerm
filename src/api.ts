@@ -590,13 +590,14 @@ export function stringToBytes(s: string): number[] {
 }
 
 /** SFTP 上传/下载进度：全局事件，按 payload 里的 transferId 分发给对应的传输行 */
-export async function onSftpProgress(
-  handler: (p: { transferId: string; transferred: number; total: number }) => void
-): Promise<UnlistenFn> {
-  return listen<{ transferId: string; transferred: number; total: number }>(
-    "nx://sftp/progress",
-    (ev) => handler(ev.payload)
-  );
+export type SftpPhase = "transferring" | "reconnecting" | "resuming";
+type SftpProgress = { transferId: string; transferred: number; total: number; phase: SftpPhase };
+export async function onSftpProgress(handler: (p: SftpProgress) => void): Promise<UnlistenFn> {
+  return listen<SftpProgress>("nx://sftp/progress", (ev) => handler(ev.payload));
+}
+
+export function onSftpAuthFinished(handler: (sessionId: string) => void): Promise<UnlistenFn> {
+  return listen<string>("nx://sftp/auth-finished", (ev) => handler(ev.payload));
 }
 
 /** 订阅某个会话的远端输出 */

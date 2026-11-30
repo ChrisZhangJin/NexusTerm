@@ -14,6 +14,9 @@ pub enum Error {
     /// Any errors related to I/O
     #[error("I/O: {0}")]
     IO(String),
+    /// The transport is closed; no more requests can be sent.
+    #[error("session closed")]
+    Disconnected,
     /// Time limit for receiving response packet exceeded
     #[error("Timeout")]
     Timeout,
@@ -41,14 +44,14 @@ impl From<io::Error> for Error {
 }
 
 impl<T> From<MpscSendError<T>> for Error {
-    fn from(err: MpscSendError<T>) -> Self {
-        Self::UnexpectedBehavior(format!("SendError: {}", err))
+    fn from(_: MpscSendError<T>) -> Self {
+        Self::Disconnected
     }
 }
 
 impl From<OneshotRecvError> for Error {
-    fn from(err: OneshotRecvError) -> Self {
-        Self::UnexpectedBehavior(format!("RecvError: {}", err))
+    fn from(_: OneshotRecvError) -> Self {
+        Self::Disconnected
     }
 }
 

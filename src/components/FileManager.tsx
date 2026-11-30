@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as RMouseEvent, type MutableRefObject, type ReactNode } from "react";
 import { confirm as confirmNative } from "@tauri-apps/plugin-dialog";
 import { homeDir } from "@tauri-apps/api/path";
-import { api, onSftpProgress } from "../api";
+import { api, onSftpProgress, type SftpPhase } from "../api";
 import { resolveAuth } from "../lib/auth";
 import { normalizeTimeout, toFriendlyError } from "../lib/errors";
 import { isWindows } from "../lib/platform";
@@ -47,6 +47,7 @@ interface Transfer {
   status: "queued" | "running" | "done" | "error" | "canceled";
   /** 经「队列」加入：排队中的项一次只放行一个，前一个结束才轮到下一个 */
   viaQueue?: boolean;
+  phase?: SftpPhase;
   error?: string;
   startedAt: number;
   /** 上一次采样的时间戳/字节数，用来算瞬时速度（两次 progress 事件之间的差分） */
@@ -524,9 +525,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   transfersRef.current = transfers;
   // Update before invoking IPC, not after React commits, so a reconnect cannot race a start.
   const runningRef = useRef(new Set<string>());
-  /** 正在等取消生效的 id：取消是异步的（要等拷贝循环下一轮才检查标志），
-   *  这段等待期里后端返回的还是「失败」，不是「已取消」——靠这个集合纠正状态。 */
-  const cancelingRef = useRef<Set<string>>(new Set());
+  const disconnectedRef = useRef(false);
   // 登记传输活动，App 关标签前据此确认
   useEffect(() => registerSftpActivity(tabId, () => ({
     running: runningRef.current.size,
@@ -534,7 +533,14 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
   })), [tabId]);
 
   useEffect(() => {
-    const sub = onSftpProgress(({ transferId, transferred, total }) => {
+    const sub = onSftpProgress(({ transferId, transferred, total, phase }) => {
+      if (!runningRef.current.has(transferId)) return;
+      if (phase === "resuming" && disconnectedRef.current) {
+        disconnectedRef.current = false;
+        connectionRef.current = "ready";
+        setStatus("ready");
+        setStatusMsg("");
+      }
       // 事件是全局广播：别的标签（display:none 但仍挂载）的传输不是我的，
       // 原样返回旧数组，避免白白重渲染
       setTransfers((prev) =>
@@ -543,6 +549,9 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
           : prev.map((t) => {
               if (t.id !== transferId || t.status !== "running") return t;
               const now = Date.now();
+              if (phase !== "transferring" || t.phase !== "transferring" || transferred < t.lastSampleBytes) {
+                return { ...t, phase, transferred, size: total || t.size, speed: 0, lastSampleAt: now, lastSampleBytes: transferred };
+              }
               const dt = (now - t.lastSampleAt) / 1000;
               const speed = dt > 0.2 ? (transferred - t.lastSampleBytes) / dt : t.speed;
               return {
@@ -731,6 +740,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
 
   const reconnectSftp = () => {
     if (connectionRef.current === "connecting" || runningRef.current.size > 0) return;
+    disconnectedRef.current = false;
     connectionRef.current = "connecting";
     connectionEpochRef.current++;
     setRemoteBusy(false);
@@ -876,17 +886,25 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     run.then(
       (n) => {
         runningRef.current.delete(id);
-        cancelingRef.current.delete(id);
         setTransfers((prev) => prev.map((t) => (t.id === id ? { ...t, status: "done", transferred: n, size: n } : t)));
         if (kind === "upload") void loadRemote(remotePathRef.current);
         else void loadLocal(localPathRef.current);
       },
       (e) => {
         runningRef.current.delete(id);
-        const wasCanceling = cancelingRef.current.delete(id);
+        const failure = e as { code?: string; message?: string } | undefined;
+        const code = failure?.code;
+        const message = typeof failure?.message === "string" ? failure.message : String(e);
+        const wasCanceling = code === "canceled" || code === "canceledDisconnected";
+        if (code === "disconnected" || code === "canceledDisconnected") {
+          disconnectedRef.current = true;
+          connectionRef.current = "error";
+          setStatus("error");
+          setStatusMsg(t("已断开，请重连 SFTP", "Disconnected — reconnect SFTP"));
+        }
         setTransfers((prev) =>
           prev.map((t) =>
-            t.id === id ? { ...t, status: wasCanceling ? "canceled" : "error", error: wasCanceling ? undefined : String(e) } : t
+            t.id === id ? { ...t, status: wasCanceling ? "canceled" : "error", error: wasCanceling ? undefined : message } : t
           )
         );
       }
@@ -966,8 +984,8 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
     const dest = tf.kind === "upload" ? tf.remotePath : tf.localPath;
     try {
       const ok = await confirmNative(t(
-        "从 0 B 重新传输「{name}」？已有的目标文件将被覆盖：\n{dest}",
-        "Restart \"{name}\" from 0 B? This will overwrite any existing destination file:\n{dest}",
+        "从 0 B 重新传输「{name}」？不会覆盖已存在的目标文件：\n{dest}",
+        "Restart \"{name}\" from 0 B? An existing destination will not be overwritten:\n{dest}",
         { name: tf.name, dest }
       ), { kind: "warning", okLabel: t("从头重试", "Retry from start"), cancelLabel: t("取消", "Cancel") });
       if (!ok || !canRetry()) return;
@@ -990,7 +1008,6 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
       return;
     }
     if (t.status !== "running" || !runningRef.current.has(t.id)) return;
-    cancelingRef.current.add(t.id);
     void api.sftpCancelTransfer(t.id).catch(() => {});
   };
 
@@ -1122,12 +1139,15 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
       y: Math.min(ev.clientY, window.innerHeight - (side === "remote" ? 320 : 220)),
     });
 
+  const recovering = transfers.some((row) => row.status === "running" && row.phase === "reconnecting");
+
   return (
     <div className="fm" style={{ display: active ? "flex" : "none" }}>
       <div className="fm-head">
         <strong>SFTP · {session.name}</strong>
         <span className={`fm-status fm-status-${status}`}>
-          {status === "ready"
+          {recovering ? t("已断开，正在重连…", "Disconnected — reconnecting…")
+            : status === "ready"
             ? t("已连接", "Connected")
             : status === "connecting"
               ? t("连接中…", "Connecting…")
@@ -1308,7 +1328,9 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
                     {tf.status === "queued"
                       ? t("排队中", "Queued")
                       : tf.status === "running"
-                      ? t("进行中", "In progress")
+                      ? tf.phase === "reconnecting" ? t("正在重连…", "Reconnecting…")
+                        : tf.phase === "resuming" ? t("正在验证续传…", "Verifying resume…")
+                        : t("进行中", "In progress")
                       : tf.status === "done"
                         ? t("已完成", "Done")
                         : tf.status === "canceled"
@@ -1332,7 +1354,7 @@ export default function FileManager({ session, tabId, passphrase, onClose, activ
                   <span className="fm-xfer-path" title={tf.remotePath}>
                     {tf.remotePath}
                   </span>
-                  <span className="fm-xfer-speed">{tf.status === "running" ? `${formatSize(tf.speed)}/s` : "—"}</span>
+                  <span className="fm-xfer-speed">{tf.status === "running" && tf.phase === "transferring" ? `${formatSize(tf.speed)}/s` : "—"}</span>
                   <span className="fm-xfer-eta">{formatEta(tf)}</span>
                   {tf.status === "error" && (
                     <div className="fm-xfer-error" role="status">

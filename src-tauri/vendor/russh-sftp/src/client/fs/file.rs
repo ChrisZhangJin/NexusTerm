@@ -84,6 +84,32 @@ impl File {
             .map(|_| ())
     }
 
+    /// Write one bounded packet at the current position and wait for its status (with
+    /// the normal request timeout). Unlike AsyncWrite, success is a server acknowledgement.
+    /// Use on a freshly opened handle or after all AsyncWrite requests have drained.
+    pub async fn write_confirmed(&mut self, buf: &[u8]) -> SftpResult<usize> {
+        let packet_limit = self
+            .features
+            .max_packet_len
+            .saturating_sub(WRITE_OVERHEAD_LENGTH + self.handle.len() as u32)
+            as u64;
+        let limit = self
+            .features
+            .limits
+            .and_then(|l| l.write_len)
+            .unwrap_or(packet_limit)
+            .min(packet_limit);
+        let n = buf.len().min(limit as usize);
+        if !buf.is_empty() && n == 0 {
+            return Err(Error::Limited("no room for write payload".into()));
+        }
+        self.session
+            .write(self.handle.as_str(), self.pos, buf[..n].to_vec())
+            .await?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
     /// Attempts to sync all data.
     ///
     /// If the server does not support `fsync@openssh.com` sending the request will
@@ -108,14 +134,11 @@ fn check_write_result(
     result: Result<SftpResult<Packet>, oneshot::error::RecvError>,
 ) -> io::Result<()> {
     match result {
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "write channel closed",
-        )),
+        Err(_) => Err(io::Error::other(Error::Disconnected)),
         Ok(Ok(Packet::Status(s))) if s.status_code == StatusCode::Ok => Ok(()),
         Ok(Ok(Packet::Status(s))) => Err(io::Error::other(s.error_message)),
         Ok(Ok(_)) => Err(io::Error::other("unexpected response packet")),
-        Ok(Err(e)) => Err(io::Error::other(e.to_string())),
+        Ok(Err(e)) => Err(io::Error::other(e)),
     }
 }
 
@@ -185,7 +208,7 @@ impl AsyncRead for File {
                         Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
                             Ok(None)
                         }
-                        Err(e) => Err(io::Error::other(e.to_string())),
+                        Err(e) => Err(io::Error::other(e)),
                     }
                 }))
             }
@@ -201,6 +224,9 @@ impl AsyncRead for File {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
             Poll::Ready(Ok(Some(data))) => {
+                if data.len() > buf.remaining() {
+                    return Poll::Ready(Err(io::Error::other(Error::UnexpectedPacket)));
+                }
                 self.pos += data.len() as u64;
                 buf.put_slice(&data[..]);
                 Poll::Ready(Ok(()))
@@ -236,7 +262,7 @@ impl AsyncSeek for File {
                     let result = session
                         .fstat(file_handle)
                         .await
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                        .map_err(|e| io::Error::other(e))?;
                     match result.attrs.size {
                         Some(size) => {
                             let new_pos = size as i64 + pos;
@@ -300,7 +326,7 @@ impl AsyncWrite for File {
                 self.state.write_acks.push_back(rx);
                 Poll::Ready(Ok(len))
             }
-            Err(e) => Poll::Ready(Err(io::Error::other(e.to_string()))),
+            Err(e) => Poll::Ready(Err(io::Error::other(e))),
         }
     }
 
@@ -322,7 +348,7 @@ impl AsyncWrite for File {
                         .fsync(file_handle)
                         .await
                         .map(|_| ())
-                        .map_err(|e| io::Error::other(e.to_string()))
+                        .map_err(|e| io::Error::other(e))
                 }))
             }
         })
@@ -351,7 +377,7 @@ impl AsyncWrite for File {
                     session
                         .close(file_handle)
                         .await
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                        .map_err(|e| io::Error::other(e))?;
                     Ok(())
                 }))
             }

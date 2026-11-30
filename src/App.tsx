@@ -19,7 +19,7 @@ import {
 import KeyManagerDialog from "./components/KeyManagerDialog";
 import MacroDialog from "./components/MacroDialog";
 import AuthPromptDialog from "./components/AuthPromptDialog";
-import { api, onAuthPrompt, onAgentScreen, onAgentTab, stringToBytes } from "./api";
+import { api, onAuthPrompt, onSftpAuthFinished, onAgentScreen, onAgentTab, stringToBytes } from "./api";
 import { loadAgentConfig } from "./lib/agent";
 import {
   folderMoveItems,
@@ -224,6 +224,12 @@ export default function App() {
   useEffect(() => {
     let alive = true;
     let unlisten: (() => void) | undefined;
+    const sftpFinished = onSftpAuthFinished((id) => {
+      if (!alive) return;
+      interactiveAuth.current.delete(id);
+      authCancelled.current.delete(id);
+      setAuthPrompts((prev) => prev.filter((p) => p.sessionId !== id));
+    });
     onAuthPrompt((p) => {
       // 到了这一步说明这条连接必须人工介入，自动重试只会反复弹窗
       interactiveAuth.current.add(p.sessionId);
@@ -245,6 +251,7 @@ export default function App() {
     return () => {
       alive = false;
       unlisten?.();
+      void sftpFinished.then((stop) => stop()).catch(() => {});
     };
   }, []);
 

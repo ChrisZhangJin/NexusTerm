@@ -17,8 +17,8 @@ use crate::{
     client::{run, Config},
     de,
     extensions::{
-        self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension, PosixRenameExtension, Statvfs,
-        StatvfsExtension,
+        self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension,
+        PosixRenameExtension, Statvfs, StatvfsExtension,
     },
     protocol::{
         Attrs, Close, Data, Extended, ExtendedReply, FSetStat, FileAttributes, Fstat, Handle, Init,
@@ -29,6 +29,17 @@ use crate::{
 
 pub type SftpResult<T> = Result<T, Error>;
 type SharedRequests = HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>;
+
+struct PendingRequest<'a> {
+    requests: &'a SharedRequests,
+    id: Option<u32>,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.requests.remove(&self.id);
+    }
+}
 
 pub(crate) struct SessionInner {
     version: Option<u32>,
@@ -52,10 +63,14 @@ impl SessionInner {
             return validate;
         }
 
-        Err(Error::UnexpectedBehavior(format!(
-            "Packet {:?} for unknown recipient",
-            id
-        )))
+        // A timed-out request can reply late. Do not close an otherwise live channel.
+        Ok(())
+    }
+}
+
+impl Drop for SessionInner {
+    fn drop(&mut self) {
+        self.requests.clear();
     }
 }
 
@@ -191,7 +206,7 @@ impl RawSftpSession {
         packet: Packet,
     ) -> SftpResult<oneshot::Receiver<SftpResult<Packet>>> {
         if self.tx.is_closed() {
-            return Err(Error::UnexpectedBehavior("session closed".into()));
+            return Err(Error::Disconnected);
         }
 
         let bytes = Bytes::try_from(packet)?;
@@ -204,27 +219,34 @@ impl RawSftpSession {
 
         let (tx, rx) = oneshot::channel();
         self.requests.insert(id, tx);
-        self.tx.send(bytes)?;
+        if self.tx.send(bytes).is_err() {
+            self.requests.remove(&id);
+            return Err(Error::Disconnected);
+        }
 
         Ok(rx)
     }
 
     async fn request(&self, id: Option<u32>, packet: Packet) -> SftpResult<Packet> {
         let rx = self.send(id, packet)?;
+        // Transfer cancellation drops the request future without waiting for its
+        // deadline. Remove the entry on that path as well.
+        let _pending = PendingRequest {
+            requests: &self.requests,
+            id,
+        };
         let timeout = self.timeout.load(Ordering::Relaxed);
-
-        match runtime::timeout(Duration::from_secs(timeout), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Error::UnexpectedBehavior("sender dropped".into())),
-            Err(error) => {
-                self.requests.remove(&id);
-                Err(error)
-            }
-        }
+        runtime::timeout(Duration::from_secs(timeout), rx)
+            .await?
+            .map_err(|_| Error::Disconnected)?
     }
 
     fn use_next_id(&self) -> u32 {
         self.next_req_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
     }
 
     /// Closes the inner channel stream. Called by [`Drop`]

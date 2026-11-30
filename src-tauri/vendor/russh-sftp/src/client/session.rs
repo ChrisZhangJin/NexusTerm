@@ -86,6 +86,11 @@ impl SftpSession {
         self.session.set_timeout(secs);
     }
 
+    /// Whether the SFTP request stream has already ended (not a liveness probe).
+    pub fn is_closed(&self) -> bool {
+        self.session.is_closed()
+    }
+
     /// Closes the inner channel stream.
     pub async fn close(&self) -> SftpResult<()> {
         self.session.close_session()
@@ -135,6 +140,19 @@ impl SftpSession {
             Some(file) => Ok(file.filename.to_owned()),
             None => Err(Error::UnexpectedBehavior("no file".to_owned())),
         }
+    }
+
+    /// Create a directory with permissions supplied in the request.
+    pub async fn create_dir_with_attributes<T: Into<String>>(
+        &self,
+        path: T,
+        attrs: FileAttributes,
+    ) -> SftpResult<()> {
+        self.session.mkdir(path.into(), attrs).await.map(|_| ())
+    }
+
+    pub fn supports_hardlink(&self) -> bool {
+        self.features.hardlink
     }
 
     /// Creates a new empty directory.
@@ -281,7 +299,10 @@ impl SftpSession {
             return Ok(false);
         }
 
-        self.session.posix_rename(oldpath, newpath).await.map(|_| true)
+        self.session
+            .posix_rename(oldpath, newpath)
+            .await
+            .map(|_| true)
     }
 
     /// Performs a statvfs on the remote file system path.

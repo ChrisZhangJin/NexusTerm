@@ -44,6 +44,14 @@ SFTPv3 的 `SSH_FXP_RENAME` 在 OpenSSH 上遇到已存在的目标会直接失�
 不支持时返回 `Ok(false)` 不发包。Agent 文件工具（`agent/files.rs`）靠它做远端原子写，
 不支持时才退回「备份 → 改名 → 删备份」。
 
+## 补丁 3：传输恢复所需的类型化错误及写入确认
+
+通道关闭返回 `client::error::Error::Disconnected`；读写流结束时清空等待中的回复。
+文件的异步读、关闭等将原始错误保留为 `io::Error` 的内部错误。超时或取消会移除等待项，
+迟到的回复被忽略，不会关闭仍在服务其他文件的通道。`File::write_confirmed` 以显式当前位置发送一包写入，
+只在服务端确认后推进位置，并使用请求超时。原先的流水线 `AsyncWrite` 接口仍可用。
+SFTP 面板还使用 `supports_hardlink` 和 `create_dir_with_attributes` 安全暂存和发布文件。
+
 ## 升级注意事项
 
 升级 `russh-sftp` 前先确认上游是否保留了这处 `break`（3.0.1 已经保留）；丢弃补丁

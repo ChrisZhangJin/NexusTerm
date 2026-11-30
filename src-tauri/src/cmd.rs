@@ -1014,7 +1014,7 @@ pub async fn sftp_download(
     transfer_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<u64, SftpError> {
+) -> Result<u64, crate::sftp::TransferError> {
     state.sftp.download(&id, &remote, &local, &transfer_id, &app).await
 }
 
@@ -1026,7 +1026,7 @@ pub async fn sftp_upload(
     transfer_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<u64, SftpError> {
+) -> Result<u64, crate::sftp::TransferError> {
     state.sftp.upload(&id, &local, &remote, &transfer_id, &app).await
 }
 
