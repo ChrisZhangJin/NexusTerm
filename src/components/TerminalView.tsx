@@ -55,7 +55,7 @@ import { SHIFT_ENTER_SEQ, lineHasShellPrompt, shouldSendMetaEnter, textBeforeCur
 import { historyQuery, replaceLineInput } from "../lib/historyPanel";
 import HistoryPanel from "./HistoryPanel";
 import { isSftpCommand } from "../lib/sftpCmd";
-import { opensLink } from "../lib/links";
+import { fileLinkGesture, opensLink, oscLinkTarget, visibleFileLinks } from "../lib/links";
 import { attachZmodem, type ZmodemGate } from "../lib/zmodem";
 import type { ClosedInfo, TerminalTab, Theme } from "../types";
 import { t, useLocale } from "../i18n";
@@ -528,6 +528,7 @@ export default function TerminalView({
   onCommandCommittedRef.current = onCommandCommitted;
   /** 写 pty 的那条路定义在 mount 的 effect 里，用 ref 桥给下面的回调 */
   const sendRef = useRef<(d: string) => void>(() => {});
+  const doViewRef = useRef<(path: string) => Promise<void>>(async () => {});
   /**
    * 输入法状态。接管回车之前必须问它一句：拼音组合里按回车是「上屏」，
    * 不是「执行」 —— 吞掉就打不出中文了。判定逻辑见 `lib/ime.ts`。
@@ -556,6 +557,30 @@ export default function TerminalView({
     // 本地 shell 的历史文件现在就能读；远端要等连接建立（见下面按 status 触发的 effect）。
     if (isLocal) void loadHistory(historyKey, api.historyLoadLocal).catch(() => {});
 
+    const mac = isMacOS();
+    const fileGesture = fileLinkGesture(mac);
+    const leaveLink = () => { host.title = ""; };
+    const hoverWeb = () => {
+      host.title = mac
+        ? t("⌘+点击 在浏览器中打开", "⌘+click to open in browser")
+        : t("Ctrl+点击 在浏览器中打开", "Ctrl+click to open in browser");
+    };
+    const hoverFile = () => {
+      host.title = mac
+        ? t("⌘+点击 浏览文件", "⌘+click to preview file")
+        : t("Ctrl+点击 浏览文件", "Ctrl+click to preview file");
+    };
+    const openWeb = (event: MouseEvent, uri: string) => {
+      if (!opensLink(event, mac)) return;
+      event.preventDefault();
+      void import("@tauri-apps/plugin-opener").then(({ openUrl }) => openUrl(uri)).catch(() => {});
+    };
+    const openFile = (event: MouseEvent, path: string) => {
+      if (!fileGesture.matches(event) || term.hasSelection() || zmodemRef.current?.isActive() ||
+          (!isLocal && statusRef.current !== "connected")) return;
+      event.preventDefault();
+      void doViewRef.current(path);
+    };
     const term = new Terminal({
       fontFamily,
       fontSize,
@@ -569,6 +594,21 @@ export default function TerminalView({
       // macOS 官方约定的绕过键是 ⌥（配合 macOptionIsMeta 使用）。
       // 开启后 ⌥+拖选可用；Shift 由下面的补丁补上，与 Windows 手感对齐。
       macOptionClickForcesSelection: true,
+      linkHandler: {
+        // xterm 优先处理 OSC 8；允许收到非 HTTP 目标，但只打开下列两类。
+        allowNonHttpProtocols: true,
+        activate(event, uri) {
+          const link = oscLinkTarget(uri);
+          if (link?.kind === "file") openFile(event, link.target);
+          if (link?.kind === "web" && event.button === 0) openWeb(event, link.target);
+        },
+        hover(_event, uri) {
+          const link = oscLinkTarget(uri);
+          if (link?.kind === "file") hoverFile();
+          if (link?.kind === "web") hoverWeb();
+        },
+        leave: leaveLink,
+      },
     });
 
     const fit = new FitAddon();
@@ -580,29 +620,15 @@ export default function TerminalView({
     const unicode = new Unicode11Addon();
     term.loadAddon(unicode);
     term.unicode.activeVersion = "11"; // 中文 / emoji 宽度必须启用
-    // 终端里的链接：Ctrl+点击（macOS 为 ⌘+点击）用系统浏览器打开；单纯点击不打开，免得点一下选文字就跳网页。
-    // 悬停时在终端区域显示提示（xterm 自己会给链接加下划线）
-    term.loadAddon(
-      new WebLinksAddon(
-        (event, uri) => {
-          if (!opensLink(event, isMacOS())) return;
-          event.preventDefault();
-          void import("@tauri-apps/plugin-opener")
-            .then(({ openUrl }) => openUrl(uri))
-            .catch(() => {});
-        },
-        {
-          hover: () => {
-            if (host) host.title = isMacOS()
-                ? t("⌘+点击 在浏览器中打开", "⌘+click to open in browser")
-                : t("Ctrl+点击 在浏览器中打开", "Ctrl+click to open in browser");
-          },
-          leave: () => {
-            if (host) host.title = "";
-          },
-        }
-      )
-    );
+    // 注册顺序决定重叠范围的优先级：OSC 8 → 网页链接 → 输出里的文件路径。
+    term.loadAddon(new WebLinksAddon(openWeb, { hover: hoverWeb, leave: leaveLink }));
+    const fileLinks = term.registerLinkProvider({
+      provideLinks(y, callback) {
+        callback(visibleFileLinks(term.buffer.active, y, term.cols).map((link) => ({
+          ...link, activate: openFile, hover: hoverFile, leave: leaveLink,
+        })));
+      },
+    });
     const search = new SearchAddon({ highlightLimit: 2000 });
     term.loadAddon(search);
     searchRef.current = search;
@@ -617,7 +643,19 @@ export default function TerminalView({
     hlRef.current = hl;
 
     let disposed = false;
-    const cleanups: Array<() => void> = [registerTerm(tabId, term)];
+    const cleanups: Array<() => void> = [registerTerm(tabId, term), () => fileLinks.dispose()];
+    // 捕获阶段只记录手势，不拦截 xterm 的聚焦、选区或鼠标处理。
+    host.addEventListener("mousedown", fileGesture.down, true);
+    window.addEventListener("mousemove", fileGesture.move, true);
+    window.addEventListener("mouseup", fileGesture.up, true);
+    window.addEventListener("blur", fileGesture.reset);
+    cleanups.push(() => {
+      host.removeEventListener("mousedown", fileGesture.down, true);
+      window.removeEventListener("mousemove", fileGesture.move, true);
+      window.removeEventListener("mouseup", fileGesture.up, true);
+      window.removeEventListener("blur", fileGesture.reset);
+      leaveLink();
+    });
     // 新输出写完后：记录活跃时间（还原命令等提示符用），并重扫标记高亮
     const parsedSub = term.onWriteParsed(() => {
       markOutput(tabId);
@@ -1166,10 +1204,8 @@ export default function TerminalView({
   }, [onDisconnect]);
   /** 浏览选中（或鼠标落点）的文件：相对路径按 shell 当前目录解析 */
   const doView = useCallback(
-    async (raw: string) => {
+    async (p: string) => {
       setCtxMenu(null);
-      const p = viewablePath(raw);
-      if (!p) return;
       const name = p.split(/[\\/]/).pop() ?? p;
       try {
         if (isLocal) {
@@ -1218,6 +1254,7 @@ export default function TerminalView({
     },
     [isLocal, tabId, onNotify]
   );
+  doViewRef.current = doView;
 
   const doFind = useCallback(() => {
     setCtxMenu(null);
@@ -1447,7 +1484,7 @@ export default function TerminalView({
                   className="ctx-item"
                   disabled={!p || (!isLocal && status !== "connected")}
                   title={p ? t("在新窗口中渲染查看", "Render in a new window") : t("鼠标移到一个可预览的文件名上再右键", "Right-click on a previewable file name")}
-                  onClick={() => p && void doView(ctxMenu.target)}
+                  onClick={() => p && void doView(p)}
                 >
                   <span className="ctx-ellipsis">{name ? t("浏览「{name}」", "View \"{name}\"", { name }) : t("浏览", "View")}</span>
                 </button>
