@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { isMacOS } from "./platform";
 import { t } from "../i18n";
+import type { RightClickMode } from "./rightClick";
 
 /**
  * 应用级偏好 + 快捷键配置。
@@ -26,16 +27,19 @@ export interface Prefs {
   shareSftpConnection: boolean;
   /** 终端用 GPU 渲染（xterm WebGL 渲染器；Mac 上走 Metal）。没有可用 GPU 时自动退回 CPU 渲染 */
   gpuRender: boolean;
+  /** 右键行为：menu = 只开 NexusTerm 菜单、不转发给程序（默认）；shiftMenu = 普通右键给程序，Shift+右键开菜单。判定见 lib/rightClick */
+  rightClickMode: RightClickMode;
 }
 
 const PREFS_KEY = "nx.prefs";
-const DEFAULT_PREFS: Prefs = {
+export const DEFAULT_PREFS: Prefs = {
   showResources: true,
   liveMonitor: true,
   copyOnSelect: true,
   confirmCloseTab: true,
   shareSftpConnection: true,
   gpuRender: true,
+  rightClickMode: "menu",
 };
 
 // ——— 快捷键 ———

@@ -52,6 +52,7 @@ import { themeToXterm } from "../lib/theme";
 import { isMacOS } from "../lib/platform";
 import { installMacKeyboard, setInputTrace, traceSend } from "../lib/macInput";
 import { SHIFT_ENTER_SEQ, lineHasShellPrompt, shouldSendMetaEnter, textBeforeCursor, wantsMetaEnter } from "../lib/shiftEnter";
+import { decideRightClick } from "../lib/rightClick";
 import { historyQuery, replaceLineInput } from "../lib/historyPanel";
 import HistoryPanel from "./HistoryPanel";
 import { isSftpCommand } from "../lib/sftpCmd";
@@ -966,9 +967,37 @@ export default function TerminalView({
       );
     });
 
+    // ——— 右键：按偏好决定给程序还是开菜单（判定见 lib/rightClick）———
+    // menu 模式（默认）下右键只开我们的菜单：右键的 mousedown/mouseup 必须在到达 xterm
+    // 之前掐掉，否则 xterm 的鼠标上报会把右键送给 tmux（set -g mouse on），它会弹一个
+    // 看不见的菜单，把随后从我们菜单粘贴的文本当快捷键吃掉（v = 竖分屏）。
+    // xterm 的鼠标监听都挂在 host 内部（div.xterm / screenElement），document 上的
+    // mouseup 只有「鼠标上报开启且那次 mousedown 已放行」才会注册，所以在 host 捕获
+    // 必然先于它们。每次事件现读偏好，设置里改完立即生效。
+    const onRightBlock = (e: MouseEvent) => {
+      const d = decideRightClick(getPrefs().rightClickMode, e.shiftKey, e.button);
+      if (d.forwardToApp) return;
+      // xterm 的 mousedown 处理里有 this.focus()，被掐掉后右键不再聚焦终端，这里补上
+      if (e.type === "mousedown") term.focus();
+      e.stopPropagation();
+    };
+    // contextmenu 不在此拦：菜单要靠它弹出；preventDefault 只挡系统菜单，见 onCtxMenu
+    host.addEventListener("mousedown", onRightBlock, true);
+    host.addEventListener("mouseup", onRightBlock, true);
+    host.addEventListener("auxclick", onRightBlock, true);
+    cleanups.push(() => {
+      host.removeEventListener("mousedown", onRightBlock, true);
+      host.removeEventListener("mouseup", onRightBlock, true);
+      host.removeEventListener("auxclick", onRightBlock, true);
+    });
+
     // 右键弹出终端上下文菜单（断开/复制/粘贴/全选/清屏）
     const onCtxMenu = (e: MouseEvent) => {
+      // 挡掉系统菜单；弹不弹我们的由模式决定（shiftMenu 的普通右键交给程序，菜单不弹）
       e.preventDefault();
+      // contextmenu 就是右键路径，固定按 button=2 判（个别平台/键盘菜单键会报 0）
+      const d = decideRightClick(getPrefs().rightClickMode, e.shiftKey, 2);
+      if (!d.showMenu) return;
       if (zmodem.isActive()) return;
       const MENU_W = 190;
       const MENU_H = 372;

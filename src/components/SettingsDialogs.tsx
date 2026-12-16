@@ -21,6 +21,7 @@ import { normalizeBudget, parseBudgetInput, type RunBudget } from "../lib/agentB
 import { normalizePrice, priceFor } from "../lib/usage";
 import { detectGpu } from "../lib/gpuRender";
 import { t, useLocale } from "../i18n";
+import type { RightClickMode } from "../lib/rightClick";
 import LanguageSelect from "./LanguageSelect";
 import type { ModelPrice } from "../types";
 import MasterPasswordDialog, { type MasterPasswordMode } from "./MasterPasswordDialog";
@@ -279,6 +280,23 @@ export function BehaviorDialog(p: BehaviorProps) {
             </em>
           </span>
         </label>
+
+        <div className="row">
+          <label>{t("右键行为", "Right-click")}</label>
+          <select
+            value={prefs.rightClickMode}
+            onChange={(e) => setPrefs({ rightClickMode: e.target.value as RightClickMode })}
+          >
+            <option value="menu">{t("打开菜单（不发给程序）", "Open menu (not sent to app)")}</option>
+            <option value="shiftMenu">{t("Shift+右键打开菜单", "Shift+right-click for menu")}</option>
+          </select>
+        </div>
+        <p className="ag-hint">
+          {t(
+            "菜单模式：右键只弹 NexusTerm 菜单，不转发给 tmux / vim 这类程序；Shift 菜单模式：普通右键交给程序，按住 Shift 右键才弹菜单。",
+            "Menu mode: right-click only opens NexusTerm's menu and is not forwarded to programs like tmux/vim. Shift mode: plain right-click goes to the app; hold Shift and right-click to open the menu."
+          )}
+        </p>
 
         <div className="settings-section">{t("宏", "Macros")}</div>
         <div className="row">
