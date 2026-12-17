@@ -53,6 +53,7 @@ import { isMacOS } from "../lib/platform";
 import { installMacKeyboard, setInputTrace, traceSend } from "../lib/macInput";
 import { SHIFT_ENTER_SEQ, lineHasShellPrompt, shouldSendMetaEnter, textBeforeCursor, wantsMetaEnter } from "../lib/shiftEnter";
 import { decideRightClick } from "../lib/rightClick";
+import { hasFileDrag } from "../lib/fileDrag";
 import { historyQuery, replaceLineInput } from "../lib/historyPanel";
 import HistoryPanel from "./HistoryPanel";
 import { isSftpCommand } from "../lib/sftpCmd";
@@ -1362,7 +1363,7 @@ export default function TerminalView({
   };
 
   // —— 外部文件拖入 = 上传（远端执行 rz，ZMODEM 握手后直接发送拖入的文件） ——
-  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const hasFiles = (e: React.DragEvent) => hasFileDrag(e.dataTransfer?.types);
   const onDragEnter = useCallback((e: React.DragEvent) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
@@ -1385,6 +1386,8 @@ export default function TerminalView({
       e.preventDefault();
       dragDepth.current = 0;
       setDropHint(false);
+      // 右键菜单开着时 drop 落在全屏 backdrop / 菜单上（见下方渲染），先收菜单再走上传
+      setCtxMenu(null);
       const files = Array.from(e.dataTransfer.files ?? []).filter((f) => f.size > 0 || f.type !== "");
       if (files.length === 0) {
         onNotify?.(t("没有可上传的文件（不支持直接拖入文件夹）", "Nothing to upload (folders can't be dropped)"));
@@ -1422,6 +1425,10 @@ export default function TerminalView({
     },
     [isLocal, tabId, onNotify]
   );
+
+  // 右键菜单（menu 模式下普通右键就会开）打开时，全屏 .ctx-backdrop 盖在终端上，
+  // 拖入的文件事件落在它上面而到不了 host：不挂这组处理，drop 会被静默吞掉、rz 根本不会发
+  const dropProps = { onDragEnter, onDragOver, onDragLeave, onDrop };
 
   const applyMarks = useCallback(
     (rules: MarkRule[], cs: boolean) => {
@@ -1486,8 +1493,9 @@ export default function TerminalView({
             className="ctx-backdrop"
             onClick={() => setCtxMenu(null)}
             onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
+            {...dropProps}
           />
-          <div ref={ctxRef} className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
+          <div ref={ctxRef} className="ctx-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }} {...dropProps}>
             <button className="ctx-item" onClick={doDisconnect}>
               {t("断开", "Disconnect")}
               <Kbd combo={sc.disconnect} />
