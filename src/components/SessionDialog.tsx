@@ -21,6 +21,17 @@ interface Props {
   onClose: () => void;
 }
 
+/** 小眼睛图标：off=true 表示当前是明文（画斜杠），点击将隐藏 */
+function EyeIcon({ off }: { off: boolean }) {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z" />
+      <circle cx="12" cy="12" r="3" />
+      {off && <line x1="3" y1="3" x2="21" y2="21" />}
+    </svg>
+  );
+}
+
 export default function SessionDialog({ editing, macros, onSave, onClose }: Props) {
   useLocale();
   const [name, setName] = useState("");
@@ -51,6 +62,10 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
    * （下次连接时验证码被拒）离病因隔着一次连接，几乎没法归因。
    */
   const [showSeed, setShowSeed] = useState(false);
+  /** 2FA 区块是否展开。不常用，默认收起；收起时标题行上有状态徽标，不会让人误以为没配置 */
+  const [totpOpen, setTotpOpen] = useState(false);
+  /** 登录密码是否明文。每次打开对话框 / 切换连接都回到掩码 */
+  const [showPassword, setShowPassword] = useState(false);
   const [totpChecking, setTotpChecking] = useState(false);
   const [totpResult, setTotpResult] = useState<{ ok: boolean; msg: string } | null>(null);
   /** 浏览选中的外部密钥是否加密（密钥库里的条目直接看 KeyInfo.encrypted） */
@@ -65,6 +80,8 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
 
   useEffect(() => {
     api.listKeys().then(setKeys).catch(() => {});
+    setShowPassword(false);
+    setTotpOpen(false);
     if (editing) {
       setName(editing.name);
       // 根目录（"/"）在界面上展示为空
@@ -206,6 +223,17 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
     }
   };
 
+  /** 2FA 折叠标题上的状态徽标：收起时也能看出是否已配置 / 有未保存改动 */
+  const totpStatus = !totpTouched
+    ? hasSeed
+      ? { on: true, text: t("已配置", "Configured") }
+      : { on: false, text: t("未配置", "Not set") }
+    : totpSeed.trim()
+      ? { on: true, text: t("待保存", "Unsaved") }
+      : hasSeed
+        ? { on: false, text: t("保存后清除", "Cleared on save") }
+        : { on: false, text: t("未配置", "Not set") };
+
   const submit = async () => {
     setError(null);
     if (!host.trim()) return setError(t("主机不能为空", "Host is required"));
@@ -324,13 +352,22 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
         <div className="row">
           <label>{t("认证", "Auth")}</label>
           <div className="seg">
-            {(["password", "key", "agent"] as const).map((k) => (
+            {/*
+              Agent 认证已不再提供给新建 / 普通编辑。只有「本来就是 agent」的旧连接
+              才多显示一个兼容按钮，让 authType 保持原值、不被静默改成 password。
+              后端仍支持 agent，所以旧连接照常可连。
+            */}
+            {(editing?.authType === "agent"
+              ? (["password", "key", "agent"] as const)
+              : (["password", "key"] as const)
+            ).map((k) => (
               <button
                 key={k}
+                type="button"
                 className={authType === k ? "seg-btn active" : "seg-btn"}
                 onClick={() => setAuthType(k)}
               >
-                {k === "password" ? t("密码", "Password") : k === "key" ? t("私钥", "Private key") : "Agent"}
+                {k === "password" ? t("密码", "Password") : k === "key" ? t("私钥", "Private key") : t("Agent（旧）", "Agent (legacy)")}
               </button>
             ))}
           </div>
@@ -339,12 +376,24 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
         {authType === "password" && (
           <div className="row">
             <label>{t("密码", "Password")}</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={t("随连接配置保存，可随数据库迁移到其他机器", "Saved with the connection; moves with the database to other machines")}
-            />
+            <div className="key-pick">
+              <input
+                type={showPassword ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={t("随连接配置保存，可随数据库迁移到其他机器", "Saved with the connection; moves with the database to other machines")}
+              />
+              <button
+                type="button"
+                className="eye-btn"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? t("隐藏密码", "Hide password") : t("显示密码", "Show password")}
+                aria-pressed={showPassword}
+                title={showPassword ? t("隐藏密码", "Hide password") : t("显示密码", "Show password")}
+              >
+                <EyeIcon off={showPassword} />
+              </button>
+            </div>
           </div>
         )}
 
@@ -401,7 +450,10 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
 
         {authType === "agent" && (
           <p className="hint">
-            {t("使用系统 ssh-agent 中的凭据。需先在终端执行 ssh-add。", "Uses credentials from the system ssh-agent. Run ssh-add in a terminal first.")}
+            {t(
+              "这是旧的 ssh-agent 连接，保持原样仍可连接。想改用其他方式，点上面的「密码」或「私钥」即可。",
+              "This is a legacy ssh-agent connection and still connects as-is. Pick Password or Private key above to switch."
+            )}
           </p>
         )}
 
@@ -411,6 +463,22 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
         */}
         <div className="row">
           <label>{t("二次验证", "2FA")}</label>
+          <button
+            type="button"
+            className="fold-btn"
+            aria-expanded={totpOpen}
+            onClick={() => setTotpOpen((v) => !v)}
+          >
+            <span className="fold-caret">{totpOpen ? "▾" : "▸"}</span>
+            <span>{t("二次验证（可选）", "2FA (optional)")}</span>
+            <span className={totpStatus.on ? "fold-badge on" : "fold-badge"}>{totpStatus.text}</span>
+          </button>
+        </div>
+
+        {totpOpen && (
+          <>
+        <div className="row">
+          <label />
           <div className="key-pick">
             <input
               // 种子是手抄进来的一长串 base32，看不见极易抄错，所以这里配了显示切换
@@ -469,6 +537,8 @@ export default function SessionDialog({ editing, macros, onSave, onClose }: Prop
             "With a seed saved, you won't need your phone when the server asks for a code. Click Check to compute the current code and compare it with your phone app before saving — otherwise a typo only shows up on the next connect. The seed is encrypted on this machine and can't be decrypted elsewhere; re-enter it on a new machine. The computed code is submitted automatically the first time; if the server rejects it, the rest of this connection's prompts are only prefilled and wait for you to confirm — repeated failures can lock the account."
           )}
         </p>
+          </>
+        )}
 
         <div className="row">
           <label />

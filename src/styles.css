@@ -1478,6 +1478,28 @@ button.sb-host:focus-visible, .sb-settings-btn:focus-visible {
 .key-pick select { flex: 1; min-width: 0; }
 .key-pick .btn { flex: 0 0 auto; padding: 0 10px; }
 
+/* 密码框右侧的显示 / 隐藏小眼睛 */
+.eye-btn {
+  flex: 0 0 auto; width: 32px; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--text-dim); cursor: pointer; padding: 0;
+}
+.eye-btn:hover, .eye-btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+
+/* 2FA 折叠行：紧凑的一行，状态徽标在右侧 */
+.fold-btn {
+  flex: 1; display: flex; align-items: center; gap: 6px; min-width: 0;
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 6px;
+  color: var(--text); cursor: pointer; padding: 6px 9px; font-size: 12.5px; text-align: left;
+}
+.fold-btn:hover { border-color: var(--accent); }
+.fold-caret { color: var(--text-dim); width: 10px; }
+.fold-badge {
+  margin-left: auto; font-size: 11px; padding: 1px 8px; border-radius: 10px;
+  border: 1px solid var(--border); color: var(--text-dim);
+}
+.fold-badge.on { color: #12141a; background: var(--accent); border-color: var(--accent); }
+
 
 /* ——— 终端查找条 ——— */
 /* AI 驾驶中的只读横幅（只盖在被驾驶的那个会话上） */
